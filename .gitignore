@@ -11,6 +11,15 @@ dist-ssr/
 .env.*.local
 *recovery-codes*.txt
 
+# Local SQLite database
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local tunnel binary
+cloudflared.exe
+
 # Logs
 *.log
 npm-debug.log*

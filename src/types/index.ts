@@ -6,6 +6,7 @@ export type Category =
   | 'Bills'
   | 'Shopping'
   | 'Health'
+  | 'UPI'
   | 'Salary'
   | 'Freelance'
   | 'Other';
@@ -24,6 +25,8 @@ export interface Transaction {
   date: string; // YYYY-MM-DD
   paymentMethod: PaymentMethod;
   note: string;
+  merchant?: string;
+  source?: string;
   createdAt: string;
 }
 
@@ -52,6 +55,7 @@ export const ALL_CATEGORIES: Category[] = [
   'Bills',
   'Shopping',
   'Health',
+  'UPI',
   'Salary',
   'Freelance',
   'Other',
@@ -63,6 +67,7 @@ export const EXPENSE_CATEGORIES: Category[] = [
   'Bills',
   'Shopping',
   'Health',
+  'UPI',
   'Other',
 ];
 
@@ -85,6 +90,7 @@ export const CATEGORY_COLORS: Record<Category, string> = {
   Bills: '#991B1B',
   Shopping: '#EF4444',
   Health: '#525252',
+  UPI: '#B91C1C',
   Salary: '#0A0A0A',
   Freelance: '#404040',
   Other: '#A3A3A3',

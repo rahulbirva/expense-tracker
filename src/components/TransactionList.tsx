@@ -5,6 +5,7 @@ import {
   Pencil,
   Plus,
   ReceiptText,
+  RefreshCw,
   Search,
   Trash2,
   Upload,
@@ -30,6 +31,8 @@ export function TransactionList() {
   const {
     transactions,
     settings,
+    isSyncing,
+    refreshTransactions,
     openEditModal,
     openAddModal,
     deleteTransaction,
@@ -102,6 +105,19 @@ export function TransactionList() {
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void refreshTransactions()}
+            disabled={isSyncing}
+            aria-label="Refresh transactions"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin motion-reduce:animate-none' : ''}`}
+            />
+            Refresh
+          </button>
+
           <button
             type="button"
             onClick={() => setIsImportOpen(true)}

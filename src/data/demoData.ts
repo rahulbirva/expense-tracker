@@ -154,5 +154,6 @@ export const DEFAULT_BUDGETS: BudgetMap = {
   Bills: 15000,
   Shopping: 8000,
   Health: 4500,
+  UPI: 5000,
   Other: 3000,
 };

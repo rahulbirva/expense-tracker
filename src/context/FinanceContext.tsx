@@ -8,6 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { createDemoTransactions, DEFAULT_BUDGETS } from '../data/demoData';
+import { expenseApiService } from '../services/apiService';
 import { localStorageRepository } from '../services/storageService';
 import type {
   AppSettings,
@@ -18,7 +19,7 @@ import type {
   Transaction,
   TransactionInput,
 } from '../types';
-import { getMonthKey } from '../utils/formatters';
+import { formatCurrency, getMonthKey } from '../utils/formatters';
 
 interface KpiSummary {
   totalBalance: number;
@@ -40,6 +41,8 @@ interface FinanceContextValue {
   isTransactionModalOpen: boolean;
   editingTransaction: Transaction | null;
   isSettingsOpen: boolean;
+  isSyncing: boolean;
+  refreshTransactions: () => Promise<void>;
   addTransaction: (input: TransactionInput) => void;
   addTransactionsBulk: (inputs: TransactionInput[]) => void;
   updateTransaction: (id: string, input: TransactionInput) => void;
@@ -65,17 +68,29 @@ function computePercentageChange(current: number, previous: number): number | nu
   return ((current - previous) / previous) * 100;
 }
 
-export function FinanceProvider({ children }: { children: React.ReactNode }) {
-  const [transactions, setTransactions] = useState<Transaction[]>(() => {
-    if (!localStorageRepository.isInitialized()) {
-      const demo = createDemoTransactions();
-      localStorageRepository.saveTransactions(demo);
-      localStorageRepository.saveBudgets(DEFAULT_BUDGETS);
-      localStorageRepository.markInitialized();
-      return demo;
+function transactionsDiffer(a: Transaction[], b: Transaction[]): boolean {
+  if (a.length !== b.length) return true;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.amount !== y.amount ||
+      x.category !== y.category ||
+      x.date !== y.date ||
+      x.note !== y.note ||
+      x.type !== y.type ||
+      x.paymentMethod !== y.paymentMethod
+    ) {
+      return true;
     }
-    return localStorageRepository.getTransactions();
-  });
+  }
+  return false;
+}
+
+export function FinanceProvider({ children }: { children: React.ReactNode }) {
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [isSyncing, setIsSyncing] = useState(false);
 
   const [budgets, setBudgets] = useState<BudgetMap>(() => {
     const stored = localStorageRepository.getBudgets();
@@ -92,6 +107,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
+  const transactionsRef = useRef<Transaction[]>(transactions);
+  transactionsRef.current = transactions;
+  const settingsRef = useRef<AppSettings>(settings);
+  settingsRef.current = settings;
+  const knownIdsRef = useRef<Set<string>>(new Set());
+  const lastLocalMutationRef = useRef<number>(0);
+  const initialSyncDoneRef = useRef<boolean>(false);
 
   const showToast = useCallback((notification: Omit<ToastNotification, 'id'>) => {
     if (toastTimerRef.current) {
@@ -110,10 +132,97 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     setToast(null);
   }, []);
 
-  // Persist changes
+  // Persist changes to localStorage cache (after initial server sync)
   useEffect(() => {
+    if (!initialSyncDoneRef.current) return;
     localStorageRepository.saveTransactions(transactions);
+    knownIdsRef.current = new Set(transactions.map((tx) => tx.id));
   }, [transactions]);
+
+  const syncFromServer = useCallback(
+    async (isInitial: boolean, showSpinner = false) => {
+      if (!isInitial && Date.now() - lastLocalMutationRef.current < 1500) {
+        return;
+      }
+
+      if (showSpinner) setIsSyncing(true);
+      try {
+        const remote = await expenseApiService.fetchAll();
+
+        if (!isInitial && Date.now() - lastLocalMutationRef.current < 1500) {
+          return;
+        }
+
+        const newWebhookItems = !isInitial
+          ? remote.transactions.filter((tx) => !knownIdsRef.current.has(tx.id))
+          : [];
+
+        if (
+          isInitial ||
+          transactionsDiffer(remote.transactions, transactionsRef.current)
+        ) {
+          knownIdsRef.current = new Set(remote.transactions.map((t) => t.id));
+          setTransactions(remote.transactions);
+        }
+
+        if (isInitial && Object.keys(remote.budgets).length > 0) {
+          setBudgets((prev) => ({ ...prev, ...remote.budgets }));
+        }
+
+        if (newWebhookItems.length > 0) {
+          const latest = newWebhookItems[0];
+          const label = latest.merchant || latest.note || latest.category;
+          showToast({
+            message:
+              newWebhookItems.length === 1
+                ? `${latest.source || 'UPI'} expense logged: ${formatCurrency(latest.amount, settingsRef.current.currency)} • ${label}`
+                : `${newWebhookItems.length} new UPI expenses synced`,
+            variant: 'success',
+          });
+        }
+
+        initialSyncDoneRef.current = true;
+      } catch {
+        // Backend unreachable; fall back to localStorage on initial load
+        if (isInitial && !initialSyncDoneRef.current) {
+          const fallback = localStorageRepository.getTransactions();
+          knownIdsRef.current = new Set(fallback.map((t) => t.id));
+          setTransactions(fallback);
+          initialSyncDoneRef.current = true;
+        }
+      } finally {
+        if (showSpinner) setIsSyncing(false);
+      }
+    },
+    [showToast]
+  );
+
+  const refreshTransactions = useCallback(async () => {
+    await syncFromServer(false, true);
+  }, [syncFromServer]);
+
+  // Initial load from GET /api/expenses + 4-second polling for live webhook updates
+  useEffect(() => {
+    void syncFromServer(true);
+
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && initialSyncDoneRef.current) {
+        void syncFromServer(false);
+      }
+    }, 4000);
+
+    const onFocus = () => {
+      if (initialSyncDoneRef.current) {
+        void syncFromServer(false);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [syncFromServer]);
 
   useEffect(() => {
     localStorageRepository.saveBudgets(budgets);
@@ -171,12 +280,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const addTransaction = useCallback(
     (input: TransactionInput) => {
+      lastLocalMutationRef.current = Date.now();
       const newTx: Transaction = {
         ...input,
         id: crypto.randomUUID(),
         createdAt: new Date().toISOString(),
       };
+      knownIdsRef.current.add(newTx.id);
       setTransactions((prev) => [newTx, ...prev]);
+      void expenseApiService.createTransaction(newTx).catch(() => {});
       showToast({
         message: `${input.type === 'income' ? 'Income' : 'Expense'} added successfully`,
         variant: 'success',
@@ -188,13 +300,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const addTransactionsBulk = useCallback(
     (inputs: TransactionInput[]) => {
       if (inputs.length === 0) return;
+      lastLocalMutationRef.current = Date.now();
       const nowISO = new Date().toISOString();
       const created: Transaction[] = inputs.map((input) => ({
         ...input,
         id: crypto.randomUUID(),
         createdAt: nowISO,
       }));
+      for (const tx of created) {
+        knownIdsRef.current.add(tx.id);
+      }
       setTransactions((prev) => [...created, ...prev]);
+      void expenseApiService.createTransactionsBulk(created).catch(() => {});
       showToast({
         message: `Imported ${created.length} UPI/bank ${created.length === 1 ? 'transaction' : 'transactions'}`,
         variant: 'success',
@@ -205,9 +322,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const updateTransaction = useCallback(
     (id: string, input: TransactionInput) => {
+      lastLocalMutationRef.current = Date.now();
       setTransactions((prev) =>
         prev.map((tx) => (tx.id === id ? { ...tx, ...input } : tx))
       );
+      void expenseApiService.updateTransaction(id, input).catch(() => {});
       showToast({
         message: 'Transaction updated',
         variant: 'success',
@@ -221,17 +340,23 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       const target = transactions.find((tx) => tx.id === id);
       if (!target) return;
 
+      lastLocalMutationRef.current = Date.now();
+      knownIdsRef.current.delete(id);
       setTransactions((prev) => prev.filter((tx) => tx.id !== id));
+      void expenseApiService.deleteTransaction(id).catch(() => {});
 
       showToast({
         message: `Deleted "${target.note || target.category}"`,
         variant: 'danger',
         actionLabel: 'Undo',
         onAction: () => {
+          lastLocalMutationRef.current = Date.now();
+          knownIdsRef.current.add(target.id);
           setTransactions((prev) => {
             if (prev.some((tx) => tx.id === target.id)) return prev;
             return [target, ...prev];
           });
+          void expenseApiService.createTransaction(target).catch(() => {});
           dismissToast();
         },
       });
@@ -241,7 +366,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const updateBudget = useCallback(
     (category: Category, limit: number) => {
+      lastLocalMutationRef.current = Date.now();
       setBudgets((prev) => ({ ...prev, [category]: limit }));
+      void expenseApiService.updateBudget(category, limit).catch(() => {});
       showToast({
         message: `Updated ${category} monthly budget`,
         variant: 'success',
@@ -279,9 +406,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   );
 
   const resetDemoData = useCallback(() => {
+    lastLocalMutationRef.current = Date.now();
     const demo = createDemoTransactions();
+    knownIdsRef.current = new Set(demo.map((t) => t.id));
     setTransactions(demo);
     setBudgets(DEFAULT_BUDGETS);
+    void expenseApiService
+      .clearAll()
+      .then(() => expenseApiService.createTransactionsBulk(demo, DEFAULT_BUDGETS))
+      .catch(() => {});
     showToast({
       message: 'Restored 12 realistic demo transactions & budgets',
       variant: 'success',
@@ -289,8 +422,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   }, [showToast]);
 
   const clearAllData = useCallback(() => {
+    lastLocalMutationRef.current = Date.now();
+    knownIdsRef.current.clear();
     setTransactions([]);
     localStorageRepository.clearAll();
+    void expenseApiService.clearAll().catch(() => {});
     showToast({
       message: 'All transactions cleared',
       variant: 'default',
@@ -378,6 +514,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       isTransactionModalOpen,
       editingTransaction,
       isSettingsOpen,
+      isSyncing,
+      refreshTransactions,
       addTransaction,
       addTransactionsBulk,
       updateTransaction,
@@ -404,6 +542,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       isTransactionModalOpen,
       editingTransaction,
       isSettingsOpen,
+      isSyncing,
+      refreshTransactions,
       addTransaction,
       addTransactionsBulk,
       updateTransaction,

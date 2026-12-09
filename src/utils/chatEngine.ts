@@ -113,6 +113,7 @@ const CATEGORY_KEYWORDS: Record<Category, string[]> = {
     'dentist',
     'checkup',
   ],
+  UPI: ['upi', 'phonepe', 'gpay', 'paytm', 'bhim'],
   Salary: ['salary', 'payroll', 'paycheck', 'stipend', 'bonus'],
   Freelance: ['freelance', 'client', 'invoice', 'consulting', 'gig', 'project'],
   Other: ['other', 'misc', 'gift', 'donation'],
