@@ -8,10 +8,16 @@ import React, {
   useState,
 } from 'react';
 import { createDemoTransactions, DEFAULT_BUDGETS } from '../data/demoData';
-import { expenseApiService } from '../services/apiService';
+import {
+  ApiHttpError,
+  authApiService,
+  buildApiUrl,
+  expenseApiService,
+} from '../services/apiService';
 import { localStorageRepository } from '../services/storageService';
 import type {
   AppSettings,
+  AuthUser,
   BudgetMap,
   Category,
   CurrencyCode,
@@ -33,6 +39,8 @@ interface KpiSummary {
 }
 
 interface FinanceContextValue {
+  user: AuthUser | null;
+  authLoading: boolean;
   transactions: Transaction[];
   budgets: BudgetMap;
   settings: AppSettings;
@@ -41,7 +49,13 @@ interface FinanceContextValue {
   isTransactionModalOpen: boolean;
   editingTransaction: Transaction | null;
   isSettingsOpen: boolean;
+  isConnectPhoneOpen: boolean;
   isSyncing: boolean;
+  login: (email: string, password: string) => Promise<void>;
+  register: (email: string, password: string, name?: string) => Promise<void>;
+  logout: () => Promise<void>;
+  regenerateWebhookToken: () => Promise<string | null>;
+  testIngestSms: () => Promise<Transaction | null>;
   refreshTransactions: () => Promise<void>;
   addTransaction: (input: TransactionInput) => void;
   addTransactionsBulk: (inputs: TransactionInput[]) => void;
@@ -58,6 +72,8 @@ interface FinanceContextValue {
   closeTransactionModal: () => void;
   openSettingsModal: () => void;
   closeSettingsModal: () => void;
+  openConnectPhoneModal: () => void;
+  closeConnectPhoneModal: () => void;
   dismissToast: () => void;
 }
 
@@ -89,6 +105,8 @@ function transactionsDiffer(a: Transaction[], b: Transaction[]): boolean {
 }
 
 export function FinanceProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [isSyncing, setIsSyncing] = useState(false);
 
@@ -105,6 +123,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [isTransactionModalOpen, setIsTransactionModalOpen] = useState(false);
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isConnectPhoneOpen, setIsConnectPhoneOpen] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
   const transactionsRef = useRef<Transaction[]>(transactions);
@@ -132,15 +151,126 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     setToast(null);
   }, []);
 
+  // Restore active JWT/cookie session on mount
+  useEffect(() => {
+    let active = true;
+    const bootstrapAuth = async () => {
+      const token = localStorageRepository.getAuthToken();
+      if (!token) {
+        // Also check HTTP-only cookie session in case user logged in via cookie
+        try {
+          const res = await authApiService.me();
+          if (active) setUser(res.user);
+        } catch {
+          if (active) setUser(null);
+        } finally {
+          if (active) setAuthLoading(false);
+        }
+        return;
+      }
+
+      try {
+        const res = await authApiService.me();
+        if (active) setUser(res.user);
+      } catch {
+        localStorageRepository.clearAuthToken();
+        if (active) setUser(null);
+      } finally {
+        if (active) setAuthLoading(false);
+      }
+    };
+
+    void bootstrapAuth();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const login = useCallback(
+    async (email: string, password: string) => {
+      const res = await authApiService.login({ email, password });
+      localStorageRepository.saveAuthToken(res.token);
+      initialSyncDoneRef.current = false;
+      knownIdsRef.current.clear();
+      setUser(res.user);
+      showToast({
+        message: `Welcome back, ${res.user.name || res.user.email}`,
+        variant: 'success',
+      });
+    },
+    [showToast]
+  );
+
+  const register = useCallback(
+    async (email: string, password: string, name?: string) => {
+      const res = await authApiService.register({ email, password, name });
+      localStorageRepository.saveAuthToken(res.token);
+      initialSyncDoneRef.current = false;
+      knownIdsRef.current.clear();
+      setUser(res.user);
+      showToast({
+        message: `Account created for ${res.user.email}`,
+        variant: 'success',
+      });
+    },
+    [showToast]
+  );
+
+  const logout = useCallback(async () => {
+    try {
+      await authApiService.logout();
+    } catch {
+      // ignore network error during logout
+    }
+    localStorageRepository.clearAuthToken();
+    localStorageRepository.clearAll();
+    initialSyncDoneRef.current = false;
+    knownIdsRef.current.clear();
+    setUser(null);
+    setTransactions([]);
+    setBudgets(DEFAULT_BUDGETS);
+    setIsSettingsOpen(false);
+    setIsConnectPhoneOpen(false);
+    setIsTransactionModalOpen(false);
+  }, []);
+
+  const regenerateWebhookToken = useCallback(async (): Promise<string | null> => {
+    const res = await authApiService.regenerateToken();
+    setUser(res.user);
+    showToast({
+      message: 'Generated new phone webhook token',
+      variant: 'success',
+    });
+    return res.webhookToken;
+  }, [showToast]);
+
+  const testIngestSms = useCallback(async (): Promise<Transaction | null> => {
+    const res = await expenseApiService.testIngestSms();
+    const expense = res.expense ?? null;
+    if (expense && !knownIdsRef.current.has(expense.id)) {
+      knownIdsRef.current.add(expense.id);
+      setTransactions((prev) =>
+        prev.some((t) => t.id === expense.id) ? prev : [expense, ...prev]
+      );
+      const label = expense.merchant || expense.note || expense.category;
+      showToast({
+        message: `${expense.source || 'SMS'} logged: ${formatCurrency(expense.amount, settingsRef.current.currency)} • ${label}`,
+        variant: 'success',
+      });
+    }
+    return expense;
+  }, [showToast]);
+
   // Persist changes to localStorage cache (after initial server sync)
   useEffect(() => {
-    if (!initialSyncDoneRef.current) return;
+    if (!user || !initialSyncDoneRef.current) return;
     localStorageRepository.saveTransactions(transactions);
     knownIdsRef.current = new Set(transactions.map((tx) => tx.id));
-  }, [transactions]);
+  }, [user, transactions]);
 
   const syncFromServer = useCallback(
     async (isInitial: boolean, showSpinner = false, force = false) => {
+      if (!user) return;
       if (
         !isInitial &&
         !force &&
@@ -173,8 +303,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           setTransactions(remote.transactions);
         }
 
-        if (isInitial && Object.keys(remote.budgets).length > 0) {
-          setBudgets((prev) => ({ ...prev, ...remote.budgets }));
+        if (isInitial) {
+          setBudgets(
+            Object.keys(remote.budgets).length > 0
+              ? { ...DEFAULT_BUDGETS, ...remote.budgets }
+              : DEFAULT_BUDGETS
+          );
         }
 
         if (newWebhookItems.length > 0) {
@@ -190,7 +324,14 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         }
 
         initialSyncDoneRef.current = true;
-      } catch {
+      } catch (err) {
+        if (err instanceof ApiHttpError && err.status === 401) {
+          localStorageRepository.clearAuthToken();
+          initialSyncDoneRef.current = false;
+          setUser(null);
+          setTransactions([]);
+          return;
+        }
         // Backend unreachable; fall back to localStorage on initial load
         if (isInitial && !initialSyncDoneRef.current) {
           const fallback = localStorageRepository.getTransactions();
@@ -202,7 +343,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         if (showSpinner) setIsSyncing(false);
       }
     },
-    [showToast]
+    [user, showToast]
   );
 
   const refreshTransactions = useCallback(async () => {
@@ -211,11 +352,18 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   // Initial load + SSE real-time stream + 3.5s fallback polling + focus/visibility sync
   useEffect(() => {
+    if (!user) return;
     void syncFromServer(true);
 
     let eventSource: EventSource | null = null;
     if (typeof EventSource !== 'undefined') {
-      eventSource = new EventSource('/api/expenses/stream');
+      const token = localStorageRepository.getAuthToken();
+      const streamPath = token
+        ? `/api/expenses/stream?token=${encodeURIComponent(token)}`
+        : '/api/expenses/stream';
+      eventSource = new EventSource(buildApiUrl(streamPath), {
+        withCredentials: true,
+      });
       eventSource.addEventListener('expense', (event) => {
         if (!initialSyncDoneRef.current) return;
         try {
@@ -271,7 +419,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('focus', onFocusOrVisible);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [syncFromServer, showToast]);
+  }, [user, syncFromServer, showToast]);
 
   useEffect(() => {
     localStorageRepository.saveBudgets(budgets);
@@ -499,6 +647,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const openSettingsModal = useCallback(() => setIsSettingsOpen(true), []);
   const closeSettingsModal = useCallback(() => setIsSettingsOpen(false), []);
+  const openConnectPhoneModal = useCallback(() => setIsConnectPhoneOpen(true), []);
+  const closeConnectPhoneModal = useCallback(() => setIsConnectPhoneOpen(false), []);
 
   const kpi = useMemo<KpiSummary>(() => {
     const now = new Date();
@@ -555,6 +705,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<FinanceContextValue>(
     () => ({
+      user,
+      authLoading,
       transactions,
       budgets,
       settings,
@@ -563,7 +715,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       isTransactionModalOpen,
       editingTransaction,
       isSettingsOpen,
+      isConnectPhoneOpen,
       isSyncing,
+      login,
+      register,
+      logout,
+      regenerateWebhookToken,
+      testIngestSms,
       refreshTransactions,
       addTransaction,
       addTransactionsBulk,
@@ -580,9 +738,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       closeTransactionModal,
       openSettingsModal,
       closeSettingsModal,
+      openConnectPhoneModal,
+      closeConnectPhoneModal,
       dismissToast,
     }),
     [
+      user,
+      authLoading,
       transactions,
       budgets,
       settings,
@@ -591,7 +753,13 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       isTransactionModalOpen,
       editingTransaction,
       isSettingsOpen,
+      isConnectPhoneOpen,
       isSyncing,
+      login,
+      register,
+      logout,
+      regenerateWebhookToken,
+      testIngestSms,
       refreshTransactions,
       addTransaction,
       addTransactionsBulk,
@@ -608,6 +776,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       closeTransactionModal,
       openSettingsModal,
       closeSettingsModal,
+      openConnectPhoneModal,
+      closeConnectPhoneModal,
       dismissToast,
     ]
   );

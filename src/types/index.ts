@@ -42,6 +42,14 @@ export interface AppSettings {
   grokModel?: string;
 }
 
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string | null;
+  webhookToken: string;
+  createdAt: string;
+}
+
 export interface ToastNotification {
   id: string;
   message: string;

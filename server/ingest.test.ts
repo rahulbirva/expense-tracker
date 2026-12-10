@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createApp } from './app.js';
-import { ExpenseDatabase } from './db.js';
+import { signAuthToken } from './auth.js';
+import { ExpenseDatabase, normalizeTursoUrl } from './db.js';
 
 const TEST_API_KEY = 'test-ingest-secret-123';
 
@@ -13,6 +17,7 @@ interface JsonResponse<T = Record<string, unknown>> {
 
 async function startTestServer() {
   const db = new ExpenseDatabase(':memory:');
+  await db.init();
   const app = createApp({ db, ingestApiKey: TEST_API_KEY });
   const server = http.createServer(app);
 
@@ -248,14 +253,18 @@ describe('POST /api/expenses/ingest', () => {
       assert.ok(res.body.expense.created_at);
     }
 
-    assert.equal(db.listExpenses().length, cases.length);
+    assert.equal((await db.listExpenses()).length, cases.length);
   });
 
   it('safely parses multi-line SMS JSON payloads with raw newlines and broadcasts SSE', async () => {
+    const admin = await db.ensureDefaultAdminUser(TEST_API_KEY);
+    const adminJwt = signAuthToken(admin);
+
     const sseController = new AbortController();
-    const sseRes = await fetch(`${baseUrl}/api/expenses/stream`, {
-      signal: sseController.signal,
-    });
+    const sseRes = await fetch(
+      `${baseUrl}/api/expenses/stream?token=${encodeURIComponent(adminJwt)}`,
+      { signal: sseController.signal }
+    );
     assert.equal(sseRes.status, 200);
     const reader = sseRes.body!.getReader();
     const decoder = new TextDecoder();
@@ -316,7 +325,7 @@ describe('POST /api/expenses/ingest', () => {
       assert.equal(res.body.reason, 'Not a debit transaction');
     }
 
-    assert.equal(db.listExpenses().length, 0);
+    assert.equal((await db.listExpenses()).length, 0);
   });
 
   it('suppresses duplicate expenses with same amount and merchant within 60 seconds', async () => {
@@ -340,7 +349,7 @@ describe('POST /api/expenses/ingest', () => {
     );
     assert.equal(duplicate.status, 200);
     assert.equal(duplicate.body.status, 'duplicate');
-    assert.equal(db.listExpenses().length, 1);
+    assert.equal((await db.listExpenses()).length, 1);
 
     // Different amount within 60s is saved normally
     const differentAmount = await postIngest<{ status: string }>(
@@ -350,11 +359,13 @@ describe('POST /api/expenses/ingest', () => {
     );
     assert.equal(differentAmount.status, 200);
     assert.equal(differentAmount.body.status, 'saved');
-    assert.equal(db.listExpenses().length, 2);
+    assert.equal((await db.listExpenses()).length, 2);
 
-    // Record older than 60s should NOT suppress a new identical expense
+    // Record older than 60s for same user should NOT suppress a new identical expense
+    const admin = await db.ensureDefaultAdminUser(TEST_API_KEY);
     const seventySecondsAgo = new Date(Date.now() - 70_000).toISOString();
-    db.insertExpense({
+    await db.insertExpense({
+      userId: admin.id,
       amount: 99,
       merchant: 'Tea Stall',
       category: 'Food',
@@ -369,7 +380,286 @@ describe('POST /api/expenses/ingest', () => {
     );
     assert.equal(afterWindow.status, 200);
     assert.equal(afterWindow.body.status, 'saved');
-    assert.equal(db.listExpenses().length, 4);
+    assert.equal((await db.listExpenses()).length, 4);
+  });
+
+  it('exposes GET /health for cloud uptime checks', async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: 'ok' });
+  });
+});
+
+describe('Multi-user SaaS auth & isolation', () => {
+  let db: ExpenseDatabase;
+  let server: http.Server;
+  let baseUrl: string;
+
+  beforeEach(async () => {
+    ({ db, server, baseUrl } = await startTestServer());
+  });
+
+  afterEach(async () => {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+    db.close();
+  });
+
+  it('rejects unauthenticated requests to protected expense endpoints', async () => {
+    for (const [method, endpoint] of [
+      ['GET', '/api/auth/me'],
+      ['GET', '/api/expenses'],
+      ['GET', '/api/expenses/summary'],
+      ['POST', '/api/expenses'],
+      ['POST', '/api/expenses/test-ingest'],
+      ['DELETE', '/api/expenses/non-existent'],
+      ['GET', '/api/expenses/stream'],
+    ]) {
+      const res = await fetch(`${baseUrl}${endpoint}`, { method });
+      assert.equal(res.status, 401, `${method} ${endpoint} should return 401`);
+    }
+  });
+
+  it('registers users with lf_live_ tokens, isolates expenses/webhooks, and rotates tokens', async () => {
+    const regA = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@example.com',
+        password: 'password123',
+        name: 'Alice',
+      }),
+    });
+    assert.equal(regA.status, 201);
+    const setCookieA = regA.headers.get('set-cookie') ?? '';
+    assert.ok(setCookieA.includes('lf_token='));
+    assert.ok(setCookieA.includes('HttpOnly'));
+    const aliceAuth = (await regA.json()) as {
+      token: string;
+      user: { id: string; email: string; name: string; webhookToken: string };
+    };
+    assert.match(aliceAuth.user.webhookToken, /^lf_live_[a-f0-9]{32}$/);
+
+    const regB = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'bob@example.com',
+        password: 'password456',
+        name: 'Bob',
+      }),
+    });
+    assert.equal(regB.status, 201);
+    const bobAuth = (await regB.json()) as {
+      token: string;
+      user: { id: string; email: string; webhookToken: string };
+    };
+    assert.notEqual(aliceAuth.user.webhookToken, bobAuth.user.webhookToken);
+
+    // Login & /api/auth/me verification
+    const loginA = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'alice@example.com',
+        password: 'password123',
+      }),
+    });
+    assert.equal(loginA.status, 200);
+    const meA = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${aliceAuth.token}` },
+    });
+    assert.equal(meA.status, 200);
+    const meABody = (await meA.json()) as { user: { id: string; email: string } };
+    assert.equal(meABody.user.id, aliceAuth.user.id);
+
+    // Same SMS sent to Alice and Bob via their own webhook tokens: per-user isolation + per-user dedup
+    const smsPayload = {
+      title: 'Kotak Bank',
+      body: 'Sent Rs.150.00 from Kotak Bank A/c X0659 to SWIGGY on 10-12-26. UPI Ref 999888777666',
+    };
+
+    const ingestAlice = await postIngest<{
+      status: string;
+      expense: { id: string; userId: string; amount: number; upiRef: string };
+    }>(baseUrl, smsPayload, aliceAuth.user.webhookToken);
+    assert.equal(ingestAlice.status, 200);
+    assert.equal(ingestAlice.body.status, 'saved');
+    assert.equal(ingestAlice.body.expense.userId, aliceAuth.user.id);
+    assert.equal(ingestAlice.body.expense.upiRef, '999888777666');
+
+    // Identical UPI Ref for Bob MUST succeed (dedup is per-user, not global!)
+    const ingestBob = await postIngest<{
+      status: string;
+      expense: { id: string; userId: string };
+    }>(baseUrl, smsPayload, bobAuth.user.webhookToken);
+    assert.equal(ingestBob.status, 200);
+    assert.equal(ingestBob.body.status, 'saved');
+    assert.equal(ingestBob.body.expense.userId, bobAuth.user.id);
+
+    // Duplicate UPI Ref for Alice MUST be suppressed
+    const ingestAliceDup = await postIngest<{ status: string }>(
+      baseUrl,
+      smsPayload,
+      aliceAuth.user.webhookToken
+    );
+    assert.equal(ingestAliceDup.status, 200);
+    assert.equal(ingestAliceDup.body.status, 'duplicate');
+
+    // Alice's manual expense & GET isolation
+    const aliceList = await fetch(`${baseUrl}/api/expenses`, {
+      headers: { Authorization: `Bearer ${aliceAuth.token}` },
+    });
+    assert.equal(aliceList.status, 200);
+    const aliceExpenses = (await aliceList.json()) as {
+      transactions: Array<{ id: string; userId: string }>;
+    };
+    assert.equal(aliceExpenses.transactions.length, 1);
+    assert.equal(aliceExpenses.transactions[0].id, ingestAlice.body.expense.id);
+
+    const aliceSummary = await fetch(`${baseUrl}/api/expenses/summary`, {
+      headers: { Authorization: `Bearer ${aliceAuth.token}` },
+    });
+    assert.equal(aliceSummary.status, 200);
+    const summaryJson = (await aliceSummary.json()) as {
+      totalExpenses: number;
+      transactionCount: number;
+    };
+    assert.equal(summaryJson.totalExpenses, 150);
+    assert.equal(summaryJson.transactionCount, 1);
+
+    // Bob cannot delete Alice's expense
+    const bobDeleteAlice = await fetch(
+      `${baseUrl}/api/expenses/${ingestAlice.body.expense.id}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${bobAuth.token}` },
+      }
+    );
+    assert.equal(bobDeleteAlice.status, 404);
+
+    // Token regeneration invalidates old token and activates new token
+    const regenRes = await fetch(`${baseUrl}/api/auth/regenerate-token`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceAuth.token}` },
+    });
+    assert.equal(regenRes.status, 200);
+    const regenBody = (await regenRes.json()) as {
+      webhookToken: string;
+      user: { webhookToken: string };
+    };
+    assert.match(regenBody.webhookToken, /^lf_live_[a-f0-9]{32}$/);
+    assert.notEqual(regenBody.webhookToken, aliceAuth.user.webhookToken);
+
+    const oldTokenIngest = await postIngest(
+      baseUrl,
+      { title: 'PhonePe', body: 'Paid ₹40 to Chai Point' },
+      aliceAuth.user.webhookToken
+    );
+    assert.equal(oldTokenIngest.status, 401);
+
+    const newTokenIngest = await postIngest<{ status: string }>(
+      baseUrl,
+      { title: 'PhonePe', body: 'Paid ₹40 to Chai Point' },
+      regenBody.webhookToken
+    );
+    assert.equal(newTokenIngest.status, 200);
+    assert.equal(newTokenIngest.body.status, 'saved');
+  });
+
+  it('simulates a bank UPI SMS via POST /api/expenses/test-ingest for the authenticated user', async () => {
+    const reg = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'sim@example.com',
+        password: 'password123',
+        name: 'Sim User',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    const { token, user } = (await reg.json()) as {
+      token: string;
+      user: { id: string };
+    };
+
+    const simRes = await fetch(`${baseUrl}/api/expenses/test-ingest`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(simRes.status, 200);
+    const simBody = (await simRes.json()) as {
+      status: string;
+      expense: {
+        userId: string;
+        amount: number;
+        merchant: string;
+        category: string;
+        paymentMethod: string;
+        source: string;
+        upiRef: string;
+      };
+    };
+    assert.equal(simBody.status, 'saved');
+    assert.equal(simBody.expense.userId, user.id);
+    assert.equal(simBody.expense.amount, 149);
+    assert.equal(simBody.expense.merchant, 'SWIGGY INSTAMART');
+    assert.equal(simBody.expense.category, 'Food');
+    assert.equal(simBody.expense.paymentMethod, 'UPI');
+    assert.equal(simBody.expense.source, 'SimulatedSMS');
+    assert.match(simBody.expense.upiRef, /^\d{12}$/);
+  });
+});
+
+describe('Database Turso vs local SQLite fallback', () => {
+  it('falls back to a local SQLite file when Turso env vars are absent and initializes tables', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'expense-db-test-'));
+    const localDbFile = path.join(tmpDir, 'local.db');
+    const prevUrl = process.env.TURSO_DATABASE_URL;
+    const prevToken = process.env.TURSO_AUTH_TOKEN;
+    delete process.env.TURSO_DATABASE_URL;
+    delete process.env.TURSO_AUTH_TOKEN;
+
+    const localDb = new ExpenseDatabase(`file:${localDbFile}`);
+    try {
+      assert.equal(localDb.isTurso, false);
+      await localDb.init();
+      const inserted = await localDb.insertExpense({
+        amount: 42,
+        merchant: 'Local Test',
+        category: 'Other',
+      });
+      const rows = await localDb.listExpenses();
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].id, inserted.id);
+      assert.ok(fs.existsSync(localDbFile));
+    } finally {
+      localDb.close();
+      if (prevUrl !== undefined) process.env.TURSO_DATABASE_URL = prevUrl;
+      if (prevToken !== undefined) process.env.TURSO_AUTH_TOKEN = prevToken;
+      try {
+        fs.rmSync(tmpDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 50,
+        });
+      } catch {
+        // Ignore transient Windows WAL handle lock during temp cleanup
+      }
+    }
+  });
+
+  it('normalizes libsql:// Turso URLs to https://', () => {
+    assert.equal(
+      normalizeTursoUrl('libsql://expense-mohithjk.aws-ap-south-1.turso.io'),
+      'https://expense-mohithjk.aws-ap-south-1.turso.io'
+    );
+    assert.equal(
+      normalizeTursoUrl('https://expense-mohithjk.aws-ap-south-1.turso.io'),
+      'https://expense-mohithjk.aws-ap-south-1.turso.io'
+    );
   });
 });
 
@@ -403,6 +693,7 @@ describe('Ollama AI proxy endpoints', () => {
     assert(ollamaAddr && typeof ollamaAddr === 'object');
 
     const db = new ExpenseDatabase(':memory:');
+    await db.init();
     const app = createApp({
       db,
       ingestApiKey: TEST_API_KEY,

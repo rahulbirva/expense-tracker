@@ -1,14 +1,19 @@
 import { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
+  Loader2,
+  LogOut,
   MessageSquare,
   Moon,
   Plus,
   ReceiptText,
   Settings,
+  Smartphone,
   Sun,
   Target,
 } from 'lucide-react';
+import { AuthScreen } from './components/AuthScreen';
+import { ConnectPhoneModal } from './components/ConnectPhoneModal';
 import { Dashboard } from './components/Dashboard';
 import { FinanceChat } from './components/FinanceChat';
 import { SettingsModal } from './components/SettingsModal';
@@ -20,12 +25,17 @@ type NavTab = 'overview' | 'transactions' | 'budgets';
 
 export function App() {
   const {
+    user,
+    authLoading,
+    logout,
     settings,
     toggleTheme,
     openAddModal,
     openSettingsModal,
+    openConnectPhoneModal,
     isTransactionModalOpen,
     isSettingsOpen,
+    isConnectPhoneOpen,
   } = useFinance();
 
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
@@ -33,6 +43,7 @@ export function App() {
 
   // Press "/" to open quick chat when not typing in an input
   useEffect(() => {
+    if (!user) return;
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isEditable =
@@ -47,6 +58,7 @@ export function App() {
         e.key === '/' &&
         !isTransactionModalOpen &&
         !isSettingsOpen &&
+        !isConnectPhoneOpen &&
         !isChatOpen
       ) {
         e.preventDefault();
@@ -56,7 +68,27 @@ export function App() {
 
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [isTransactionModalOpen, isSettingsOpen, isChatOpen]);
+  }, [user, isTransactionModalOpen, isSettingsOpen, isConnectPhoneOpen, isChatOpen]);
+
+  if (authLoading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#FAFAFA] text-neutral-600 dark:bg-[#050505] dark:text-neutral-300">
+        <div className="inline-flex items-center gap-2 text-xs font-semibold">
+          <Loader2 className="h-4 w-4 animate-spin text-red-600" />
+          Loading LedgerFlow…
+        </div>
+      </main>
+    );
+  }
+
+  if (!user) {
+    return (
+      <>
+        <AuthScreen />
+        <Toast />
+      </>
+    );
+  }
 
   const navItems: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
@@ -112,6 +144,16 @@ export function App() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={openConnectPhoneModal}
+              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-semibold text-neutral-800 transition hover:border-red-600/40 hover:bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-200 dark:hover:border-red-500/40 dark:hover:bg-neutral-900"
+              aria-label="Connect Phone"
+            >
+              <Smartphone className="h-3.5 w-3.5 text-red-600 dark:text-red-500" />
+              <span className="hidden sm:inline">Connect Phone</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setIsChatOpen(true)}
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-neutral-200 bg-white px-2.5 text-xs font-semibold text-neutral-800 transition hover:border-red-600/40 hover:bg-neutral-50 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-200 dark:hover:border-red-500/40 dark:hover:bg-neutral-900"
             >
@@ -155,6 +197,16 @@ export function App() {
                 N
               </kbd>
             </button>
+
+            <button
+              type="button"
+              onClick={() => void logout()}
+              aria-label="Sign out"
+              title={`Signed in as ${user.email} — Sign out`}
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-neutral-200 bg-white text-neutral-700 transition hover:bg-neutral-50 hover:text-red-600 dark:border-neutral-800 dark:bg-neutral-950 dark:text-neutral-300 dark:hover:bg-neutral-900 dark:hover:text-red-400"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
           </div>
         </div>
       </header>
@@ -195,6 +247,7 @@ export function App() {
       {/* Modals, Chat & Notifications */}
       <TransactionForm />
       <SettingsModal />
+      <ConnectPhoneModal />
       <FinanceChat
         isOpen={isChatOpen}
         onOpen={() => setIsChatOpen(true)}

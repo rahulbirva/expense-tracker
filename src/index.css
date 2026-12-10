@@ -8,13 +8,46 @@
 }
 
 @layer base {
+  :root {
+    --lf-bg: #fafafa;
+    --lf-surface: #ffffff;
+    --lf-text: #0a0a0a;
+    --lf-muted: #737373;
+    --lf-border: #e5e5e5;
+    --lf-accent: #dc2626;
+  }
+
+  .dark {
+    --lf-bg: #050505;
+    --lf-surface: #111111;
+    --lf-text: #ffffff;
+    --lf-muted: #a3a3a3;
+    --lf-border: #262626;
+    --lf-accent: #ef4444;
+  }
+
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
   }
 
   body {
+    background-color: var(--lf-bg);
+    color: var(--lf-text);
     transition: background-color 200ms ease, color 200ms ease;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
   }
 }
 

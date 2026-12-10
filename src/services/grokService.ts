@@ -9,6 +9,7 @@ import {
   type Transaction,
   type TransactionInput,
 } from '../types';
+import { buildApiUrl } from './apiService';
 import type { ChatActionResult, ChatMessage } from '../utils/chatEngine';
 import { formatCurrency, getMonthKey, getTodayISO } from '../utils/formatters';
 
@@ -60,14 +61,15 @@ export function resolveEndpointAndModel(
   const rawModel = (preferredModel?.trim() || envModel || '').trim();
 
   if (provider === 'ollama') {
-    let endpoint = '/api/ai/chat';
+    let endpoint = buildApiUrl('/api/ai/chat');
     if (
       envBase &&
       !envBase.includes('api.groq.com') &&
       !envBase.includes('api.x.ai')
     ) {
-      endpoint =
-        envBase.startsWith('/') || envBase.endsWith('/chat/completions')
+      endpoint = envBase.startsWith('/')
+        ? buildApiUrl(envBase)
+        : envBase.endsWith('/chat/completions')
           ? envBase
           : `${envBase.replace(/\/+$/, '')}/v1/chat/completions`;
     }

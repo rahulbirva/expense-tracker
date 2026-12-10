@@ -5,6 +5,7 @@ const STORAGE_KEYS = {
   BUDGETS: 'ledgerflow_budgets_v1',
   SETTINGS: 'ledgerflow_settings_v1',
   INITIALIZED: 'ledgerflow_initialized_v1',
+  AUTH_TOKEN: 'ledgerflow_auth_token_v1',
 } as const;
 
 /**
@@ -20,6 +21,9 @@ export interface FinanceRepository {
   saveSettings(settings: AppSettings): void;
   isInitialized(): boolean;
   markInitialized(): void;
+  getAuthToken(): string | null;
+  saveAuthToken(token: string): void;
+  clearAuthToken(): void;
   clearAll(): void;
 }
 
@@ -71,6 +75,18 @@ export const localStorageRepository: FinanceRepository = {
 
   markInitialized(): void {
     localStorage.setItem(STORAGE_KEYS.INITIALIZED, 'true');
+  },
+
+  getAuthToken(): string | null {
+    return localStorage.getItem(STORAGE_KEYS.AUTH_TOKEN);
+  },
+
+  saveAuthToken(token: string): void {
+    localStorage.setItem(STORAGE_KEYS.AUTH_TOKEN, token);
+  },
+
+  clearAuthToken(): void {
+    localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
   },
 
   clearAll(): void {

@@ -1,13 +1,20 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import {
+  createClient,
+  type Client,
+  type InStatement,
+  type Row,
+} from '@libsql/client';
 
 export type TransactionType = 'expense' | 'income';
 export type PaymentMethod = 'UPI' | 'Card' | 'Cash' | 'Bank Transfer';
 
 export interface ExpenseRecord {
   id: string;
+  userId: string | null;
   type: TransactionType;
   amount: number;
   merchant: string;
@@ -17,12 +24,14 @@ export interface ExpenseRecord {
   paymentMethod: PaymentMethod;
   note: string;
   source: string;
+  upiRef: string | null;
   created_at: string;
   createdAt: string;
 }
 
 export interface CreateExpenseInput {
   id?: string;
+  userId?: string | null;
   type?: TransactionType;
   amount: number;
   merchant?: string;
@@ -32,26 +41,44 @@ export interface CreateExpenseInput {
   paymentMethod?: PaymentMethod;
   note?: string;
   source?: string;
+  upiRef?: string | null;
   createdAt?: string;
 }
 
-interface ExpenseRow {
+export interface UserRecord {
   id: string;
-  type: string;
-  amount: number;
-  merchant: string;
-  description: string;
-  category: string;
-  date: string;
-  payment_method: string;
-  note: string;
-  source: string;
-  created_at: string;
+  email: string;
+  name: string | null;
+  passwordHash: string | null;
+  webhookToken: string;
+  createdAt: string;
 }
 
-interface BudgetRow {
-  category: string;
-  limit_amount: number;
+export interface PublicUser {
+  id: string;
+  email: string;
+  name: string | null;
+  webhookToken: string;
+  createdAt: string;
+}
+
+export interface CreateUserInput {
+  id?: string;
+  email: string;
+  name?: string | null;
+  passwordHash?: string | null;
+  webhookToken: string;
+  createdAt?: string;
+}
+
+export function toPublicUser(user: UserRecord): PublicUser {
+  return {
+    id: user.id,
+    email: user.email,
+    name: user.name,
+    webhookToken: user.webhookToken,
+    createdAt: user.createdAt,
+  };
 }
 
 function getTodayDateISO(now: Date = new Date()): string {
@@ -61,92 +88,314 @@ function getTodayDateISO(now: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-function mapRow(row: ExpenseRow): ExpenseRecord {
+function mapRow(row: Row): ExpenseRecord {
+  const paymentMethodRaw = String(row.payment_method ?? 'UPI');
+  const createdAt = String(row.created_at ?? '');
   return {
-    id: row.id,
+    id: String(row.id ?? ''),
+    userId: row.user_id !== null && row.user_id !== undefined ? String(row.user_id) : null,
     type: row.type === 'income' ? 'income' : 'expense',
-    amount: Number(row.amount),
-    merchant: row.merchant,
-    description: row.description,
-    category: row.category,
-    date: row.date,
+    amount: Number(row.amount ?? 0),
+    merchant: String(row.merchant ?? ''),
+    description: String(row.description ?? ''),
+    category: String(row.category ?? 'UPI'),
+    date: String(row.date ?? ''),
     paymentMethod:
-      row.payment_method === 'Card' ||
-      row.payment_method === 'Cash' ||
-      row.payment_method === 'Bank Transfer'
-        ? row.payment_method
+      paymentMethodRaw === 'Card' ||
+      paymentMethodRaw === 'Cash' ||
+      paymentMethodRaw === 'Bank Transfer'
+        ? paymentMethodRaw
         : 'UPI',
-    note: row.note,
-    source: row.source,
-    created_at: row.created_at,
-    createdAt: row.created_at,
+    note: String(row.note ?? ''),
+    source: String(row.source ?? 'PhonePe'),
+    upiRef: row.upi_ref !== null && row.upi_ref !== undefined ? String(row.upi_ref) : null,
+    created_at: createdAt,
+    createdAt,
   };
 }
 
+function mapUserRow(row: Row): UserRecord {
+  return {
+    id: String(row.id ?? ''),
+    email: String(row.email ?? ''),
+    name: row.name !== null && row.name !== undefined ? String(row.name) : null,
+    passwordHash:
+      row.password_hash !== null && row.password_hash !== undefined
+        ? String(row.password_hash)
+        : null,
+    webhookToken: String(row.webhook_token ?? ''),
+    createdAt: String(row.created_at ?? ''),
+  };
+}
+
+function resolveLocalSqliteUrl(dbPath: string): string {
+  if (dbPath === ':memory:') {
+    return ':memory:';
+  }
+  const cleanPath = dbPath.startsWith('file:')
+    ? dbPath.slice('file:'.length)
+    : dbPath;
+  const resolved = path.resolve(cleanPath || 'local.db');
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  return pathToFileURL(resolved).href;
+}
+
+export function normalizeTursoUrl(url: string): string {
+  return url.trim().replace(/^libsql:\/\//i, 'https://');
+}
+
 export class ExpenseDatabase {
-  private readonly db: DatabaseSync;
+  private readonly client: Client;
+  public readonly isTurso: boolean;
+  private initPromise: Promise<void> | null = null;
 
   constructor(dbPath: string = 'data/expenses.db') {
-    if (dbPath !== ':memory:') {
-      const dir = path.dirname(path.resolve(dbPath));
-      fs.mkdirSync(dir, { recursive: true });
+    const isMemory = dbPath === ':memory:';
+    const rawTursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+    const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+
+    if (!isMemory && rawTursoUrl && tursoToken) {
+      this.isTurso = true;
+      this.client = createClient({
+        url: normalizeTursoUrl(rawTursoUrl),
+        authToken: tursoToken,
+      });
+    } else {
+      this.isTurso = false;
+      this.client = createClient({
+        url: resolveLocalSqliteUrl(dbPath),
+      });
+    }
+  }
+
+  init(): Promise<void> {
+    if (!this.initPromise) {
+      this.initPromise = this.runInit();
+    }
+    return this.initPromise;
+  }
+
+  private async runInit(): Promise<void> {
+    await this.client.batch(
+      [
+        `CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          email TEXT UNIQUE NOT NULL,
+          name TEXT,
+          password_hash TEXT,
+          webhook_token TEXT UNIQUE NOT NULL,
+          created_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS expenses (
+          id TEXT PRIMARY KEY,
+          user_id TEXT,
+          type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('expense', 'income')),
+          amount REAL NOT NULL,
+          merchant TEXT NOT NULL DEFAULT '',
+          description TEXT NOT NULL DEFAULT '',
+          category TEXT NOT NULL DEFAULT 'UPI',
+          date TEXT NOT NULL,
+          payment_method TEXT NOT NULL DEFAULT 'UPI',
+          note TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT 'PhonePe',
+          upi_ref TEXT,
+          created_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS budgets (
+          category TEXT PRIMARY KEY,
+          limit_amount REAL NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS user_budgets (
+          user_id TEXT NOT NULL,
+          category TEXT NOT NULL,
+          limit_amount REAL NOT NULL,
+          PRIMARY KEY (user_id, category)
+        )`,
+      ],
+      'write'
+    );
+
+    // Safely migrate pre-existing expenses tables missing user_id or upi_ref without PRAGMA
+    try {
+      await this.client.execute('SELECT user_id FROM expenses LIMIT 1');
+    } catch {
+      await this.client.execute('ALTER TABLE expenses ADD COLUMN user_id TEXT');
     }
 
-    this.db = new DatabaseSync(dbPath);
-    if (dbPath !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
+    try {
+      await this.client.execute('SELECT upi_ref FROM expenses LIMIT 1');
+    } catch {
+      await this.client.execute('ALTER TABLE expenses ADD COLUMN upi_ref TEXT');
     }
-    this.initSchema();
+
+    await this.client.batch(
+      [
+        `CREATE INDEX IF NOT EXISTS idx_users_email
+          ON users (email)`,
+        `CREATE INDEX IF NOT EXISTS idx_users_webhook_token
+          ON users (webhook_token)`,
+        `CREATE INDEX IF NOT EXISTS idx_expenses_dedup
+          ON expenses (amount, merchant, created_at)`,
+        `CREATE INDEX IF NOT EXISTS idx_expenses_date
+          ON expenses (date DESC, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_expenses_user_created
+          ON expenses (user_id, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_expenses_user_upi_ref
+          ON expenses (user_id, upi_ref)`,
+      ],
+      'write'
+    );
   }
 
-  private initSchema(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS expenses (
-        id TEXT PRIMARY KEY,
-        type TEXT NOT NULL DEFAULT 'expense' CHECK (type IN ('expense', 'income')),
-        amount REAL NOT NULL,
-        merchant TEXT NOT NULL DEFAULT '',
-        description TEXT NOT NULL DEFAULT '',
-        category TEXT NOT NULL DEFAULT 'UPI',
-        date TEXT NOT NULL,
-        payment_method TEXT NOT NULL DEFAULT 'UPI',
-        note TEXT NOT NULL DEFAULT '',
-        source TEXT NOT NULL DEFAULT 'PhonePe',
-        created_at TEXT NOT NULL
-      );
+  // --- User Management ---
+  async createUser(input: CreateUserInput): Promise<UserRecord> {
+    await this.init();
+    const id = input.id ?? crypto.randomUUID();
+    const email = input.email.trim().toLowerCase();
+    const name = input.name?.trim() || null;
+    const passwordHash = input.passwordHash ?? null;
+    const webhookToken = input.webhookToken.trim();
+    const createdAt = input.createdAt ?? new Date().toISOString();
 
-      CREATE INDEX IF NOT EXISTS idx_expenses_dedup
-        ON expenses (amount, merchant, created_at);
+    await this.client.execute({
+      sql: `
+        INSERT INTO users (id, email, name, password_hash, webhook_token, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `,
+      args: [id, email, name, passwordHash, webhookToken, createdAt],
+    });
 
-      CREATE INDEX IF NOT EXISTS idx_expenses_date
-        ON expenses (date DESC, created_at DESC);
-
-      CREATE TABLE IF NOT EXISTS budgets (
-        category TEXT PRIMARY KEY,
-        limit_amount REAL NOT NULL
-      );
-    `);
+    return {
+      id,
+      email,
+      name,
+      passwordHash,
+      webhookToken,
+      createdAt,
+    };
   }
 
-  listExpenses(): ExpenseRecord[] {
-    const rows = this.db
-      .prepare('SELECT * FROM expenses ORDER BY date DESC, created_at DESC')
-      .all() as unknown as ExpenseRow[];
-    return rows.map(mapRow);
+  async getUserByEmail(email: string): Promise<UserRecord | null> {
+    await this.init();
+    const result = await this.client.execute({
+      sql: 'SELECT * FROM users WHERE LOWER(email) = LOWER(?) LIMIT 1',
+      args: [email.trim()],
+    });
+    return result.rows[0] ? mapUserRow(result.rows[0]) : null;
   }
 
-  findRecentDuplicate(
+  async getUserById(id: string): Promise<UserRecord | null> {
+    await this.init();
+    const result = await this.client.execute({
+      sql: 'SELECT * FROM users WHERE id = ? LIMIT 1',
+      args: [id],
+    });
+    return result.rows[0] ? mapUserRow(result.rows[0]) : null;
+  }
+
+  async getUserByWebhookToken(token: string): Promise<UserRecord | null> {
+    await this.init();
+    const result = await this.client.execute({
+      sql: 'SELECT * FROM users WHERE webhook_token = ? LIMIT 1',
+      args: [token.trim()],
+    });
+    return result.rows[0] ? mapUserRow(result.rows[0]) : null;
+  }
+
+  async updateUserWebhookToken(
+    userId: string,
+    newToken: string
+  ): Promise<UserRecord | null> {
+    await this.init();
+    await this.client.execute({
+      sql: 'UPDATE users SET webhook_token = ? WHERE id = ?',
+      args: [newToken.trim(), userId],
+    });
+    return this.getUserById(userId);
+  }
+
+  async ensureDefaultAdminUser(ingestApiKey: string): Promise<UserRecord> {
+    await this.init();
+    const existingByToken = await this.getUserByWebhookToken(ingestApiKey);
+    if (existingByToken) return existingByToken;
+
+    const existingById = await this.getUserById('default-admin');
+    if (existingById) return existingById;
+
+    return this.createUser({
+      id: 'default-admin',
+      email: 'admin@ledgerflow.local',
+      name: 'Default Admin',
+      passwordHash: null,
+      webhookToken: ingestApiKey,
+    });
+  }
+
+  async listExpenses(userId?: string): Promise<ExpenseRecord[]> {
+    await this.init();
+    if (userId) {
+      const result = await this.client.execute({
+        sql: 'SELECT * FROM expenses WHERE user_id = ? ORDER BY date DESC, created_at DESC',
+        args: [userId],
+      });
+      return result.rows.map(mapRow);
+    }
+    const result = await this.client.execute(
+      'SELECT * FROM expenses ORDER BY date DESC, created_at DESC'
+    );
+    return result.rows.map(mapRow);
+  }
+
+  async findRecentDuplicate(
     amount: number,
     merchant: string,
     windowSeconds: number = 60,
-    now: Date = new Date()
-  ): ExpenseRecord | null {
-    const cutoffIso = new Date(now.getTime() - windowSeconds * 1000).toISOString();
+    now: Date = new Date(),
+    userId?: string,
+    upiRef?: string
+  ): Promise<ExpenseRecord | null> {
+    await this.init();
+
+    if (userId && upiRef) {
+      const refResult = await this.client.execute({
+        sql: `
+          SELECT * FROM expenses
+          WHERE user_id = ?
+            AND upi_ref = ?
+          ORDER BY created_at DESC
+          LIMIT 1
+        `,
+        args: [userId, upiRef],
+      });
+      if (refResult.rows[0]) {
+        return mapRow(refResult.rows[0]);
+      }
+    }
+
+    const cutoffIso = new Date(
+      now.getTime() - windowSeconds * 1000
+    ).toISOString();
     const normalizedMerchant = merchant.trim().toLowerCase();
 
-    const row = this.db
-      .prepare(
-        `
+    if (userId) {
+      const result = await this.client.execute({
+        sql: `
+          SELECT * FROM expenses
+          WHERE user_id = ?
+            AND type = 'expense'
+            AND ABS(amount - ?) < 1e-9
+            AND LOWER(TRIM(merchant)) = ?
+            AND created_at >= ?
+          ORDER BY created_at DESC
+          LIMIT 1
+        `,
+        args: [userId, amount, normalizedMerchant, cutoffIso],
+      });
+      return result.rows[0] ? mapRow(result.rows[0]) : null;
+    }
+
+    const result = await this.client.execute({
+      sql: `
         SELECT * FROM expenses
         WHERE type = 'expense'
           AND ABS(amount - ?) < 1e-9
@@ -154,39 +403,47 @@ export class ExpenseDatabase {
           AND created_at >= ?
         ORDER BY created_at DESC
         LIMIT 1
-        `
-      )
-      .get(amount, normalizedMerchant, cutoffIso) as unknown as ExpenseRow | undefined;
+      `,
+      args: [amount, normalizedMerchant, cutoffIso],
+    });
 
+    const row = result.rows[0];
     return row ? mapRow(row) : null;
   }
 
-  insertExpense(input: CreateExpenseInput): ExpenseRecord {
+  async insertExpense(input: CreateExpenseInput): Promise<ExpenseRecord> {
+    await this.init();
     const now = new Date();
     const id = input.id ?? crypto.randomUUID();
+    const userId = input.userId ?? null;
     const type: TransactionType = input.type ?? 'expense';
     const amount = Number(Number(input.amount).toFixed(2));
     const merchant = (input.merchant ?? input.note ?? '').trim();
-    const description = (input.description ?? merchant ?? input.note ?? '').trim();
+    const description = (
+      input.description ??
+      merchant ??
+      input.note ??
+      ''
+    ).trim();
     const note = (input.note ?? description ?? merchant).trim();
     const category = (input.category ?? 'UPI').trim() || 'UPI';
     const date = input.date ?? getTodayDateISO(now);
     const paymentMethod: PaymentMethod = input.paymentMethod ?? 'UPI';
     const source = (input.source ?? 'PhonePe').trim() || 'PhonePe';
+    const upiRef = input.upiRef?.trim() || null;
     const createdAt = input.createdAt ?? now.toISOString();
 
-    this.db
-      .prepare(
-        `
+    await this.client.execute({
+      sql: `
         INSERT INTO expenses (
-          id, type, amount, merchant, description, category,
-          date, payment_method, note, source, created_at
+          id, user_id, type, amount, merchant, description, category,
+          date, payment_method, note, source, upi_ref, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `
-      )
-      .run(
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: [
         id,
+        userId,
         type,
         amount,
         merchant,
@@ -196,11 +453,14 @@ export class ExpenseDatabase {
         paymentMethod,
         note,
         source,
-        createdAt
-      );
+        upiRef,
+        createdAt,
+      ],
+    });
 
     return {
       id,
+      userId,
       type,
       amount,
       merchant,
@@ -210,40 +470,54 @@ export class ExpenseDatabase {
       paymentMethod,
       note,
       source,
+      upiRef,
       created_at: createdAt,
       createdAt,
     };
   }
 
-  insertExpensesBulk(inputs: CreateExpenseInput[]): ExpenseRecord[] {
-    const insertStmt = this.db.prepare(`
-      INSERT OR IGNORE INTO expenses (
-        id, type, amount, merchant, description, category,
-        date, payment_method, note, source, created_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+  async insertExpensesBulk(
+    inputs: CreateExpenseInput[],
+    defaultUserId?: string
+  ): Promise<ExpenseRecord[]> {
+    await this.init();
+    if (inputs.length === 0) return [];
 
     const now = new Date();
     const created: ExpenseRecord[] = [];
+    const statements: InStatement[] = [];
 
-    this.db.exec('BEGIN');
-    try {
-      for (const input of inputs) {
-        const id = input.id ?? crypto.randomUUID();
-        const type: TransactionType = input.type ?? 'expense';
-        const amount = Number(Number(input.amount).toFixed(2));
-        const merchant = (input.merchant ?? input.note ?? '').trim();
-        const description = (input.description ?? merchant ?? input.note ?? '').trim();
-        const note = (input.note ?? description ?? merchant).trim();
-        const category = (input.category ?? 'UPI').trim() || 'UPI';
-        const date = input.date ?? getTodayDateISO(now);
-        const paymentMethod: PaymentMethod = input.paymentMethod ?? 'UPI';
-        const source = (input.source ?? 'manual').trim() || 'manual';
-        const createdAt = input.createdAt ?? now.toISOString();
+    for (const input of inputs) {
+      const id = input.id ?? crypto.randomUUID();
+      const userId = input.userId ?? defaultUserId ?? null;
+      const type: TransactionType = input.type ?? 'expense';
+      const amount = Number(Number(input.amount).toFixed(2));
+      const merchant = (input.merchant ?? input.note ?? '').trim();
+      const description = (
+        input.description ??
+        merchant ??
+        input.note ??
+        ''
+      ).trim();
+      const note = (input.note ?? description ?? merchant).trim();
+      const category = (input.category ?? 'UPI').trim() || 'UPI';
+      const date = input.date ?? getTodayDateISO(now);
+      const paymentMethod: PaymentMethod = input.paymentMethod ?? 'UPI';
+      const source = (input.source ?? 'manual').trim() || 'manual';
+      const upiRef = input.upiRef?.trim() || null;
+      const createdAt = input.createdAt ?? now.toISOString();
 
-        insertStmt.run(
+      statements.push({
+        sql: `
+          INSERT OR IGNORE INTO expenses (
+            id, user_id, type, amount, merchant, description, category,
+            date, payment_method, note, source, upi_ref, created_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        args: [
           id,
+          userId,
           type,
           amount,
           merchant,
@@ -253,64 +527,14 @@ export class ExpenseDatabase {
           paymentMethod,
           note,
           source,
-          createdAt
-        );
-
-        created.push({
-          id,
-          type,
-          amount,
-          merchant,
-          description,
-          category,
-          date,
-          paymentMethod,
-          note,
-          source,
-          created_at: createdAt,
+          upiRef,
           createdAt,
-        });
-      }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+        ],
+      });
 
-    return created;
-  }
-
-  updateExpense(id: string, input: Partial<CreateExpenseInput>): ExpenseRecord | null {
-    const existing = this.db
-      .prepare('SELECT * FROM expenses WHERE id = ?')
-      .get(id) as unknown as ExpenseRow | undefined;
-
-    if (!existing) return null;
-
-    const mapped = mapRow(existing);
-    const type = input.type ?? mapped.type;
-    const amount =
-      input.amount !== undefined ? Number(Number(input.amount).toFixed(2)) : mapped.amount;
-    const note = input.note !== undefined ? input.note.trim() : mapped.note;
-    const merchant =
-      input.merchant !== undefined ? input.merchant.trim() : mapped.merchant || note;
-    const description =
-      input.description !== undefined ? input.description.trim() : note || merchant;
-    const category = input.category !== undefined ? input.category.trim() : mapped.category;
-    const date = input.date ?? mapped.date;
-    const paymentMethod = input.paymentMethod ?? mapped.paymentMethod;
-    const source = input.source ?? mapped.source;
-
-    this.db
-      .prepare(
-        `
-        UPDATE expenses
-        SET type = ?, amount = ?, merchant = ?, description = ?,
-            category = ?, date = ?, payment_method = ?, note = ?, source = ?
-        WHERE id = ?
-        `
-      )
-      .run(
+      created.push({
+        id,
+        userId,
         type,
         amount,
         merchant,
@@ -320,11 +544,103 @@ export class ExpenseDatabase {
         paymentMethod,
         note,
         source,
-        id
-      );
+        upiRef,
+        created_at: createdAt,
+        createdAt,
+      });
+    }
+
+    await this.client.batch(statements, 'write');
+    return created;
+  }
+
+  async updateExpense(
+    id: string,
+    input: Partial<CreateExpenseInput>,
+    userId?: string
+  ): Promise<ExpenseRecord | null> {
+    await this.init();
+    const existingRes = userId
+      ? await this.client.execute({
+          sql: 'SELECT * FROM expenses WHERE id = ? AND user_id = ?',
+          args: [id, userId],
+        })
+      : await this.client.execute({
+          sql: 'SELECT * FROM expenses WHERE id = ?',
+          args: [id],
+        });
+    const existing = existingRes.rows[0];
+    if (!existing) return null;
+
+    const mapped = mapRow(existing);
+    const type = input.type ?? mapped.type;
+    const amount =
+      input.amount !== undefined
+        ? Number(Number(input.amount).toFixed(2))
+        : mapped.amount;
+    const note = input.note !== undefined ? input.note.trim() : mapped.note;
+    const merchant =
+      input.merchant !== undefined
+        ? input.merchant.trim()
+        : mapped.merchant || note;
+    const description =
+      input.description !== undefined
+        ? input.description.trim()
+        : note || merchant;
+    const category =
+      input.category !== undefined ? input.category.trim() : mapped.category;
+    const date = input.date ?? mapped.date;
+    const paymentMethod = input.paymentMethod ?? mapped.paymentMethod;
+    const source = input.source ?? mapped.source;
+
+    if (userId) {
+      await this.client.execute({
+        sql: `
+          UPDATE expenses
+          SET type = ?, amount = ?, merchant = ?, description = ?,
+              category = ?, date = ?, payment_method = ?, note = ?, source = ?
+          WHERE id = ? AND user_id = ?
+        `,
+        args: [
+          type,
+          amount,
+          merchant,
+          description,
+          category,
+          date,
+          paymentMethod,
+          note,
+          source,
+          id,
+          userId,
+        ],
+      });
+    } else {
+      await this.client.execute({
+        sql: `
+          UPDATE expenses
+          SET type = ?, amount = ?, merchant = ?, description = ?,
+              category = ?, date = ?, payment_method = ?, note = ?, source = ?
+          WHERE id = ?
+        `,
+        args: [
+          type,
+          amount,
+          merchant,
+          description,
+          category,
+          date,
+          paymentMethod,
+          note,
+          source,
+          id,
+        ],
+      });
+    }
 
     return {
       id,
+      userId: mapped.userId,
       type,
       amount,
       merchant,
@@ -334,63 +650,156 @@ export class ExpenseDatabase {
       paymentMethod,
       note,
       source,
+      upiRef: mapped.upiRef,
       created_at: mapped.created_at,
       createdAt: mapped.createdAt,
     };
   }
 
-  deleteExpense(id: string): boolean {
-    const result = this.db.prepare('DELETE FROM expenses WHERE id = ?').run(id);
-    return Number(result.changes) > 0;
+  async deleteExpense(id: string, userId?: string): Promise<boolean> {
+    await this.init();
+    const result = userId
+      ? await this.client.execute({
+          sql: 'DELETE FROM expenses WHERE id = ? AND user_id = ?',
+          args: [id, userId],
+        })
+      : await this.client.execute({
+          sql: 'DELETE FROM expenses WHERE id = ?',
+          args: [id],
+        });
+    return Number(result.rowsAffected) > 0;
   }
 
-  clearExpenses(): void {
-    this.db.exec('DELETE FROM expenses;');
+  async clearExpenses(userId?: string): Promise<void> {
+    await this.init();
+    if (userId) {
+      await this.client.execute({
+        sql: 'DELETE FROM expenses WHERE user_id = ?',
+        args: [userId],
+      });
+      return;
+    }
+    await this.client.execute('DELETE FROM expenses');
   }
 
-  getBudgets(): Record<string, number> {
-    const rows = this.db
-      .prepare('SELECT category, limit_amount FROM budgets')
-      .all() as unknown as BudgetRow[];
+  async getExpenseSummary(userId: string): Promise<{
+    totalIncome: number;
+    totalExpenses: number;
+    netBalance: number;
+    transactionCount: number;
+    byCategory: Record<string, number>;
+  }> {
+    const rows = await this.listExpenses(userId);
+    let totalIncome = 0;
+    let totalExpenses = 0;
+    const byCategory: Record<string, number> = {};
+
+    for (const tx of rows) {
+      if (tx.type === 'income') {
+        totalIncome += tx.amount;
+      } else {
+        totalExpenses += tx.amount;
+        byCategory[tx.category] = Number(
+          ((byCategory[tx.category] ?? 0) + tx.amount).toFixed(2)
+        );
+      }
+    }
+
+    return {
+      totalIncome: Number(totalIncome.toFixed(2)),
+      totalExpenses: Number(totalExpenses.toFixed(2)),
+      netBalance: Number((totalIncome - totalExpenses).toFixed(2)),
+      transactionCount: rows.length,
+      byCategory,
+    };
+  }
+
+  async getBudgets(userId?: string): Promise<Record<string, number>> {
+    await this.init();
+    if (userId) {
+      const result = await this.client.execute({
+        sql: 'SELECT category, limit_amount FROM user_budgets WHERE user_id = ?',
+        args: [userId],
+      });
+      const budgets: Record<string, number> = {};
+      for (const row of result.rows) {
+        budgets[String(row.category ?? '')] = Number(row.limit_amount ?? 0);
+      }
+      return budgets;
+    }
+
+    const result = await this.client.execute(
+      'SELECT category, limit_amount FROM budgets'
+    );
     const budgets: Record<string, number> = {};
-    for (const row of rows) {
-      budgets[row.category] = Number(row.limit_amount);
+    for (const row of result.rows) {
+      budgets[String(row.category ?? '')] = Number(row.limit_amount ?? 0);
     }
     return budgets;
   }
 
-  setBudget(category: string, limitAmount: number): void {
-    this.db
-      .prepare(
-        `
+  async setBudget(
+    category: string,
+    limitAmount: number,
+    userId?: string
+  ): Promise<void> {
+    await this.init();
+    if (userId) {
+      await this.client.execute({
+        sql: `
+          INSERT INTO user_budgets (user_id, category, limit_amount)
+          VALUES (?, ?, ?)
+          ON CONFLICT(user_id, category) DO UPDATE SET limit_amount = excluded.limit_amount
+        `,
+        args: [userId, category, Number(limitAmount)],
+      });
+      return;
+    }
+
+    await this.client.execute({
+      sql: `
         INSERT INTO budgets (category, limit_amount)
         VALUES (?, ?)
         ON CONFLICT(category) DO UPDATE SET limit_amount = excluded.limit_amount
-        `
-      )
-      .run(category, Number(limitAmount));
+      `,
+      args: [category, Number(limitAmount)],
+    });
   }
 
-  replaceBudgets(budgets: Record<string, number>): void {
-    const stmt = this.db.prepare(
-      'INSERT INTO budgets (category, limit_amount) VALUES (?, ?)'
-    );
-    this.db.exec('BEGIN');
-    try {
-      this.db.exec('DELETE FROM budgets;');
+  async replaceBudgets(
+    budgets: Record<string, number>,
+    userId?: string
+  ): Promise<void> {
+    await this.init();
+    if (userId) {
+      const statements: InStatement[] = [
+        { sql: 'DELETE FROM user_budgets WHERE user_id = ?', args: [userId] },
+      ];
       for (const [category, limit] of Object.entries(budgets)) {
         if (typeof limit === 'number' && Number.isFinite(limit) && limit >= 0) {
-          stmt.run(category, limit);
+          statements.push({
+            sql: 'INSERT INTO user_budgets (user_id, category, limit_amount) VALUES (?, ?, ?)',
+            args: [userId, category, limit],
+          });
         }
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
+      await this.client.batch(statements, 'write');
+      return;
     }
+
+    const statements: InStatement[] = ['DELETE FROM budgets'];
+    for (const [category, limit] of Object.entries(budgets)) {
+      if (typeof limit === 'number' && Number.isFinite(limit) && limit >= 0) {
+        statements.push({
+          sql: 'INSERT INTO budgets (category, limit_amount) VALUES (?, ?)',
+          args: [category, limit],
+        });
+      }
+    }
+    await this.client.batch(statements, 'write');
   }
 
   close(): void {
-    this.db.close();
+    this.client.close();
   }
 }

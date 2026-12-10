@@ -1,12 +1,18 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
-import type { ExpenseDatabase } from './db.js';
+import {
+  createAuthMiddleware,
+  createAuthRouter,
+  type AuthenticatedRequest,
+} from './auth.js';
+import type { ExpenseDatabase, UserRecord } from './db.js';
 import { parseUpiNotification } from './upiNotificationParser.js';
 
 export interface AppOptions {
   db: ExpenseDatabase;
   ingestApiKey: string;
   ollamaBaseUrl?: string;
+  jwtSecret?: string;
 }
 
 function isValidApiKey(provided: string | undefined, expected: string): boolean {
@@ -82,7 +88,12 @@ function parsePaymentMethod(
   return fallback;
 }
 
-export function createApp({ db, ingestApiKey, ollamaBaseUrl }: AppOptions) {
+export function createApp({
+  db,
+  ingestApiKey,
+  ollamaBaseUrl,
+  jwtSecret,
+}: AppOptions) {
   const app = express();
   const resolvedOllamaBaseUrl = (
     ollamaBaseUrl ||
@@ -90,13 +101,16 @@ export function createApp({ db, ingestApiKey, ollamaBaseUrl }: AppOptions) {
     'http://127.0.0.1:11434'
   ).replace(/\/+$/, '');
 
-  const sseClients = new Set<Response>();
+  const requireAuth = createAuthMiddleware(db, jwtSecret);
+  const sseClients = new Map<Response, string>();
   const broadcastExpenseEvent = (
+    userId: string,
     eventName: string,
     data: Record<string, unknown>
   ) => {
     const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const client of sseClients) {
+    for (const [client, clientUserId] of sseClients.entries()) {
+      if (clientUserId !== userId) continue;
       try {
         client.write(frame);
       } catch {
@@ -104,6 +118,44 @@ export function createApp({ db, ingestApiKey, ollamaBaseUrl }: AppOptions) {
       }
     }
   };
+
+  // CORS support for hosted/cross-origin frontends (VITE_API_URL) with cookie/token auth
+  app.use((req: Request, res: Response, next) => {
+    const reqOrigin = req.header('origin');
+    const configuredOrigins = (process.env.CORS_ORIGIN || '*')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (configuredOrigins.includes('*')) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin || '*');
+      if (reqOrigin) {
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
+      }
+    } else if (reqOrigin && configuredOrigins.includes(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    } else if (configuredOrigins[0]) {
+      res.setHeader('Access-Control-Allow-Origin', configuredOrigins[0]);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    }
+
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+    );
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, x-api-key'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
 
   // Safe body parsing: handles standard JSON, multi-line SMS JSON with raw newlines, form, and plain text
   app.use((req: Request, res: Response, next) => {
@@ -163,41 +215,114 @@ export function createApp({ db, ingestApiKey, ollamaBaseUrl }: AppOptions) {
     });
   });
 
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({ status: 'ok' });
+  });
+
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok' });
   });
 
-  app.get('/api/expenses/stream', (req: Request, res: Response) => {
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders?.();
+  app.use('/api/auth', createAuthRouter(db, jwtSecret));
 
-    sseClients.add(res);
-    res.write('event: connected\ndata: {"status":"ok"}\n\n');
+  app.get(
+    '/api/expenses/stream',
+    requireAuth,
+    (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
 
-    const keepAlive = setInterval(() => {
-      try {
-        res.write(': keepalive\n\n');
-      } catch {
+      sseClients.set(res, userId);
+      res.write('event: connected\ndata: {"status":"ok"}\n\n');
+
+      const keepAlive = setInterval(() => {
+        try {
+          res.write(': keepalive\n\n');
+        } catch {
+          clearInterval(keepAlive);
+          sseClients.delete(res);
+        }
+      }, 25000);
+      keepAlive.unref?.();
+
+      req.on('close', () => {
         clearInterval(keepAlive);
         sseClients.delete(res);
-      }
-    }, 25000);
-    keepAlive.unref?.();
+      });
+    }
+  );
 
-    req.on('close', () => {
-      clearInterval(keepAlive);
-      sseClients.delete(res);
+  const processNotificationIngest = async (params: {
+    userId: string;
+    title: string;
+    body: string;
+    source: string;
+  }) => {
+    const parsed = parseUpiNotification(params.title, params.body);
+    if (!parsed.matched) {
+      return {
+        status: 'ignored' as const,
+        reason: parsed.reason,
+      };
+    }
+
+    const duplicate = await db.findRecentDuplicate(
+      parsed.amount,
+      parsed.merchant,
+      60,
+      new Date(),
+      params.userId,
+      parsed.upiRef
+    );
+    if (duplicate) {
+      return { status: 'duplicate' as const };
+    }
+
+    const expense = await db.insertExpense({
+      userId: params.userId,
+      type: 'expense',
+      amount: parsed.amount,
+      merchant: parsed.merchant,
+      description: parsed.merchant,
+      note: parsed.merchant,
+      category: parsed.category,
+      paymentMethod: parsed.paymentMethod,
+      source: params.source,
+      upiRef: parsed.upiRef ?? null,
     });
-  });
+
+    broadcastExpenseEvent(params.userId, 'expense', {
+      action: 'ingested',
+      expense,
+    });
+
+    return {
+      status: 'saved' as const,
+      expense,
+    };
+  };
 
   /**
    * Real-time PhonePe / UPI notification webhook ingestion endpoint.
+   * Resolves the target user via `users.webhook_token` (or default admin INGEST_API_KEY fallback).
    */
-  app.post('/api/expenses/ingest', (req: Request, res: Response) => {
-    const providedKey = req.header('x-api-key');
-    if (!isValidApiKey(providedKey, ingestApiKey)) {
+  app.post('/api/expenses/ingest', async (req: Request, res: Response) => {
+    const providedKey = req.header('x-api-key')?.trim();
+    if (!providedKey) {
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    let targetUser: UserRecord | null =
+      await db.getUserByWebhookToken(providedKey);
+    if (!targetUser && ingestApiKey && isValidApiKey(providedKey, ingestApiKey)) {
+      targetUser = await db.ensureDefaultAdminUser(ingestApiKey);
+    }
+
+    if (!targetUser) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -212,162 +337,242 @@ export function createApp({ db, ingestApiKey, ollamaBaseUrl }: AppOptions) {
         : 'PhonePe';
 
     console.log('[ingest payload]', JSON.stringify(req.body));
-    const parsed = parseUpiNotification(title, body);
-    if (!parsed.matched) {
-      res.status(200).json({
-        status: 'ignored',
-        reason: parsed.reason,
-      });
-      return;
-    }
-
-    const duplicate = db.findRecentDuplicate(parsed.amount, parsed.merchant, 60);
-    if (duplicate) {
-      res.status(200).json({ status: 'duplicate' });
-      return;
-    }
-
-    const expense = db.insertExpense({
-      type: 'expense',
-      amount: parsed.amount,
-      merchant: parsed.merchant,
-      description: parsed.merchant,
-      note: parsed.merchant,
-      category: parsed.category,
-      paymentMethod: parsed.paymentMethod,
+    const result = await processNotificationIngest({
+      userId: targetUser.id,
+      title,
+      body,
       source,
     });
-
-    broadcastExpenseEvent('expense', { action: 'ingested', expense });
-
-    res.status(200).json({
-      status: 'saved',
-      expense,
-    });
+    res.status(200).json(result);
   });
 
-  // Frontend synchronization endpoints
-  app.get('/api/expenses', (_req: Request, res: Response) => {
-    res.json({
-      transactions: db.listExpenses(),
-      budgets: db.getBudgets(),
-    });
-  });
+  /**
+   * Simulate a real bank UPI debit SMS for the logged-in user through the same parser & SSE pipeline.
+   */
+  app.post(
+    '/api/expenses/test-ingest',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const randomRef = String(
+        crypto.randomInt(100_000_000_000, 999_999_999_999)
+      );
+      const now = new Date();
+      const dd = String(now.getDate()).padStart(2, '0');
+      const mm = String(now.getMonth() + 1).padStart(2, '0');
+      const yy = String(now.getFullYear()).slice(-2);
 
-  app.post('/api/expenses', (req: Request, res: Response) => {
-    const body = req.body ?? {};
-    const amount = Number(body.amount);
-    if (!Number.isFinite(amount) || amount <= 0) {
-      res.status(400).json({ error: 'Valid positive amount is required' });
-      return;
+      const result = await processNotificationIngest({
+        userId: req.user!.id,
+        title: 'HDFC Bank',
+        body: `Sent Rs.149.00 from HDFC Bank A/c X1234 to SWIGGY INSTAMART on ${dd}-${mm}-${yy}. UPI Ref ${randomRef}.`,
+        source: 'SimulatedSMS',
+      });
+
+      res.status(200).json(result);
     }
+  );
 
-    const saved = db.insertExpense({
-      id: typeof body.id === 'string' ? body.id : undefined,
-      type: body.type === 'income' ? 'income' : 'expense',
-      amount,
-      merchant:
-        typeof body.merchant === 'string'
-          ? body.merchant
-          : typeof body.note === 'string'
-            ? body.note
-            : '',
-      description: typeof body.note === 'string' ? body.note : '',
-      note: typeof body.note === 'string' ? body.note : '',
-      category: typeof body.category === 'string' ? body.category : 'Other',
-      date: typeof body.date === 'string' ? body.date : undefined,
-      paymentMethod: parsePaymentMethod(body.paymentMethod, 'UPI'),
-      source: typeof body.source === 'string' ? body.source : 'manual',
-      createdAt: typeof body.createdAt === 'string' ? body.createdAt : undefined,
-    });
-
-    broadcastExpenseEvent('expense', { action: 'created', expense: saved });
-    res.status(201).json({ transaction: saved });
-  });
-
-  app.post('/api/expenses/bulk', (req: Request, res: Response) => {
-    const items = Array.isArray(req.body?.transactions) ? req.body.transactions : [];
-    const saved = db.insertExpensesBulk(
-      items
-        .filter((item: Record<string, unknown>) => Number(item?.amount) > 0)
-        .map((item: Record<string, unknown>) => ({
-          id: typeof item.id === 'string' ? item.id : undefined,
-          type: item.type === 'income' ? 'income' : 'expense',
-          amount: Number(item.amount),
-          merchant:
-            typeof item.merchant === 'string'
-              ? item.merchant
-              : typeof item.note === 'string'
-                ? item.note
-                : '',
-          description: typeof item.note === 'string' ? item.note : '',
-          note: typeof item.note === 'string' ? item.note : '',
-          category: typeof item.category === 'string' ? item.category : 'Other',
-          date: typeof item.date === 'string' ? item.date : undefined,
-          paymentMethod: parsePaymentMethod(item.paymentMethod, 'UPI'),
-          source: typeof item.source === 'string' ? item.source : 'csv',
-          createdAt: typeof item.createdAt === 'string' ? item.createdAt : undefined,
-        }))
-    );
-
-    if (req.body?.budgets && typeof req.body.budgets === 'object') {
-      db.replaceBudgets(req.body.budgets as Record<string, number>);
+  // Protected per-user frontend synchronization & summary endpoints
+  app.get(
+    '/api/expenses',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const [transactions, budgets] = await Promise.all([
+        db.listExpenses(userId),
+        db.getBudgets(userId),
+      ]);
+      res.json({
+        transactions,
+        budgets,
+      });
     }
+  );
 
-    broadcastExpenseEvent('expense', { action: 'bulk_created' });
-    res.status(201).json({ transactions: saved });
-  });
-
-  app.put('/api/expenses/:id', (req: Request<{ id: string }>, res: Response) => {
-    const body = req.body ?? {};
-    const updated = db.updateExpense(req.params.id, {
-      type: body.type === 'income' ? 'income' : body.type === 'expense' ? 'expense' : undefined,
-      amount: body.amount !== undefined ? Number(body.amount) : undefined,
-      note: typeof body.note === 'string' ? body.note : undefined,
-      merchant: typeof body.note === 'string' ? body.note : undefined,
-      description: typeof body.note === 'string' ? body.note : undefined,
-      category: typeof body.category === 'string' ? body.category : undefined,
-      date: typeof body.date === 'string' ? body.date : undefined,
-      paymentMethod:
-        body.paymentMethod !== undefined
-          ? parsePaymentMethod(body.paymentMethod, 'UPI')
-          : undefined,
-    });
-
-    if (!updated) {
-      res.status(404).json({ error: 'Transaction not found' });
-      return;
+  app.get(
+    '/api/expenses/summary',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const summary = await db.getExpenseSummary(req.user!.id);
+      res.json(summary);
     }
+  );
 
-    broadcastExpenseEvent('expense', { action: 'updated', expense: updated });
-    res.json({ transaction: updated });
-  });
+  app.post(
+    '/api/expenses',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const body = req.body ?? {};
+      const amount = Number(body.amount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ error: 'Valid positive amount is required' });
+        return;
+      }
 
-  app.delete('/api/expenses/:id', (req: Request<{ id: string }>, res: Response) => {
-    const deleted = db.deleteExpense(req.params.id);
-    if (!deleted) {
-      res.status(404).json({ error: 'Transaction not found' });
-      return;
+      const saved = await db.insertExpense({
+        id: typeof body.id === 'string' ? body.id : undefined,
+        userId,
+        type: body.type === 'income' ? 'income' : 'expense',
+        amount,
+        merchant:
+          typeof body.merchant === 'string'
+            ? body.merchant
+            : typeof body.note === 'string'
+              ? body.note
+              : '',
+        description: typeof body.note === 'string' ? body.note : '',
+        note: typeof body.note === 'string' ? body.note : '',
+        category: typeof body.category === 'string' ? body.category : 'Other',
+        date: typeof body.date === 'string' ? body.date : undefined,
+        paymentMethod: parsePaymentMethod(body.paymentMethod, 'UPI'),
+        source: typeof body.source === 'string' ? body.source : 'manual',
+        createdAt:
+          typeof body.createdAt === 'string' ? body.createdAt : undefined,
+      });
+
+      broadcastExpenseEvent(userId, 'expense', {
+        action: 'created',
+        expense: saved,
+      });
+      res.status(201).json({ transaction: saved });
     }
-    broadcastExpenseEvent('expense', { action: 'deleted', id: req.params.id });
-    res.json({ deleted: true });
-  });
+  );
 
-  app.delete('/api/expenses', (_req: Request, res: Response) => {
-    db.clearExpenses();
-    broadcastExpenseEvent('expense', { action: 'cleared' });
-    res.json({ cleared: true });
-  });
+  app.post(
+    '/api/expenses/bulk',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const items = Array.isArray(req.body?.transactions)
+        ? req.body.transactions
+        : [];
+      const saved = await db.insertExpensesBulk(
+        items
+          .filter((item: Record<string, unknown>) => Number(item?.amount) > 0)
+          .map((item: Record<string, unknown>) => ({
+            id: typeof item.id === 'string' ? item.id : undefined,
+            userId,
+            type: item.type === 'income' ? 'income' : 'expense',
+            amount: Number(item.amount),
+            merchant:
+              typeof item.merchant === 'string'
+                ? item.merchant
+                : typeof item.note === 'string'
+                  ? item.note
+                  : '',
+            description: typeof item.note === 'string' ? item.note : '',
+            note: typeof item.note === 'string' ? item.note : '',
+            category:
+              typeof item.category === 'string' ? item.category : 'Other',
+            date: typeof item.date === 'string' ? item.date : undefined,
+            paymentMethod: parsePaymentMethod(item.paymentMethod, 'UPI'),
+            source: typeof item.source === 'string' ? item.source : 'csv',
+            createdAt:
+              typeof item.createdAt === 'string' ? item.createdAt : undefined,
+          })),
+        userId
+      );
 
-  app.put('/api/budgets/:category', (req: Request<{ category: string }>, res: Response) => {
-    const limit = Number(req.body?.limit);
-    if (!Number.isFinite(limit) || limit < 0) {
-      res.status(400).json({ error: 'Valid non-negative limit is required' });
-      return;
+      if (req.body?.budgets && typeof req.body.budgets === 'object') {
+        await db.replaceBudgets(
+          req.body.budgets as Record<string, number>,
+          userId
+        );
+      }
+
+      broadcastExpenseEvent(userId, 'expense', { action: 'bulk_created' });
+      res.status(201).json({ transactions: saved });
     }
-    db.setBudget(req.params.category, limit);
-    res.json({ category: req.params.category, limit });
-  });
+  );
+
+  app.put(
+    '/api/expenses/:id',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const body = req.body ?? {};
+      const updated = await db.updateExpense(
+        String(req.params.id),
+        {
+          type:
+            body.type === 'income'
+              ? 'income'
+              : body.type === 'expense'
+                ? 'expense'
+                : undefined,
+          amount: body.amount !== undefined ? Number(body.amount) : undefined,
+          note: typeof body.note === 'string' ? body.note : undefined,
+          merchant: typeof body.note === 'string' ? body.note : undefined,
+          description: typeof body.note === 'string' ? body.note : undefined,
+          category:
+            typeof body.category === 'string' ? body.category : undefined,
+          date: typeof body.date === 'string' ? body.date : undefined,
+          paymentMethod:
+            body.paymentMethod !== undefined
+              ? parsePaymentMethod(body.paymentMethod, 'UPI')
+              : undefined,
+        },
+        userId
+      );
+
+      if (!updated) {
+        res.status(404).json({ error: 'Transaction not found' });
+        return;
+      }
+
+      broadcastExpenseEvent(userId, 'expense', {
+        action: 'updated',
+        expense: updated,
+      });
+      res.json({ transaction: updated });
+    }
+  );
+
+  app.delete(
+    '/api/expenses/:id',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const expenseId = String(req.params.id);
+      const deleted = await db.deleteExpense(expenseId, userId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Transaction not found' });
+        return;
+      }
+      broadcastExpenseEvent(userId, 'expense', {
+        action: 'deleted',
+        id: expenseId,
+      });
+      res.json({ deleted: true });
+    }
+  );
+
+  app.delete(
+    '/api/expenses',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      await db.clearExpenses(userId);
+      broadcastExpenseEvent(userId, 'expense', { action: 'cleared' });
+      res.json({ cleared: true });
+    }
+  );
+
+  app.put(
+    '/api/budgets/:category',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const limit = Number(req.body?.limit);
+      if (!Number.isFinite(limit) || limit < 0) {
+        res.status(400).json({ error: 'Valid non-negative limit is required' });
+        return;
+      }
+      await db.setBudget(String(req.params.category), limit, userId);
+      res.json({ category: String(req.params.category), limit });
+    }
+  );
 
   // Local Ollama OpenAI-compatible proxy endpoints
   app.get('/api/ai/models', async (_req: Request, res: Response) => {

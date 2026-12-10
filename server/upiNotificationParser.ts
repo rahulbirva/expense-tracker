@@ -6,6 +6,7 @@ export interface ParsedUpiExpense {
   merchant: string;
   category: string;
   paymentMethod: ParsedPaymentMethod;
+  upiRef?: string;
   rawText: string;
 }
 
@@ -170,6 +171,13 @@ function cleanMerchant(
   return merchant.slice(0, 100) || fallbackLabel;
 }
 
+export function extractUpiRef(text: string): string | undefined {
+  const match = text.match(
+    /\b(?:upi\s*ref(?:\s*no\.?)?|utr(?:\s*no\.?)?|rrn(?:\s*no\.?)?|ref(?:\s*no\.?)?)[:\s#-]*([a-zA-Z0-9]{6,36})\b/i
+  );
+  return match ? match[1].trim() : undefined;
+}
+
 export function categorizeUpiMerchant(
   merchant: string,
   fullText: string = ''
@@ -231,6 +239,7 @@ export function parseUpiNotification(
 
     const merchant = cleanMerchant(rawMerchant, fallbackLabel);
     const category = categorizeUpiMerchant(merchant, combined);
+    const upiRef = extractUpiRef(combined);
 
     return {
       matched: true,
@@ -238,6 +247,7 @@ export function parseUpiNotification(
       merchant,
       category,
       paymentMethod,
+      upiRef,
       rawText: combined,
     };
   }

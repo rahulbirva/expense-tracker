@@ -1,25 +1,105 @@
-import type { BudgetMap, Category, Transaction } from '../types';
+import type { AuthUser, BudgetMap, Category, Transaction } from '../types';
+import { localStorageRepository } from './storageService';
+
+export const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || 'http://localhost:3001'
+).replace(/\/+$/, '');
+
+export function buildApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) return path;
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
+
+export class ApiHttpError extends Error {
+  public readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiHttpError';
+    this.status = status;
+  }
+}
 
 interface ExpensesPayload {
   transactions: Transaction[];
   budgets: BudgetMap;
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(url, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
+interface AuthSessionPayload {
+  token: string;
+  user: AuthUser;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = localStorageRepository.getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...((init?.headers as Record<string, string> | undefined) ?? {}),
+  };
+  if (token && !headers.Authorization) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  const response = await fetch(buildApiUrl(path), {
+    credentials: 'include',
     ...init,
+    headers,
   });
 
   if (!response.ok) {
-    throw new Error(`API ${response.status}: ${response.statusText}`);
+    let message = `API ${response.status}: ${response.statusText}`;
+    try {
+      const body = (await response.json()) as { error?: string };
+      if (body?.error) message = body.error;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new ApiHttpError(response.status, message);
   }
 
   return (await response.json()) as T;
 }
+
+export const authApiService = {
+  register(payload: {
+    email: string;
+    password: string;
+    name?: string;
+  }): Promise<AuthSessionPayload> {
+    return requestJson<AuthSessionPayload>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  login(payload: {
+    email: string;
+    password: string;
+  }): Promise<AuthSessionPayload> {
+    return requestJson<AuthSessionPayload>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  logout(): Promise<{ ok: boolean }> {
+    return requestJson<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    });
+  },
+
+  me(): Promise<{ user: AuthUser }> {
+    return requestJson<{ user: AuthUser }>('/api/auth/me');
+  },
+
+  regenerateToken(): Promise<{ webhookToken: string; user: AuthUser }> {
+    return requestJson<{ webhookToken: string; user: AuthUser }>(
+      '/api/auth/regenerate-token',
+      { method: 'POST' }
+    );
+  },
+};
 
 export const expenseApiService = {
   fetchAll(): Promise<ExpensesPayload> {
@@ -70,5 +150,17 @@ export const expenseApiService = {
       method: 'PUT',
       body: JSON.stringify({ limit }),
     });
+  },
+
+  testIngestSms(): Promise<{
+    status: string;
+    expense?: Transaction;
+  }> {
+    return requestJson<{ status: string; expense?: Transaction }>(
+      '/api/expenses/test-ingest',
+      {
+        method: 'POST',
+      }
+    );
   },
 };
