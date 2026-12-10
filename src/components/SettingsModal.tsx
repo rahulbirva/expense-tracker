@@ -11,7 +11,11 @@ import {
   X,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
-import { GROK_MODELS, resolveGrokApiKey } from '../services/grokService';
+import {
+  GROK_MODELS,
+  resolveEndpointAndModel,
+  resolveGrokApiKey,
+} from '../services/grokService';
 import { CURRENCY_CONFIG, type CurrencyCode } from '../types';
 
 export function SettingsModal() {
@@ -28,13 +32,18 @@ export function SettingsModal() {
 
   const [confirmClear, setConfirmClear] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
-  const [modelDraft, setModelDraft] = useState('grok-3-mini');
+  const [modelDraft, setModelDraft] = useState('qwen2.5:7b');
   const [showKey, setShowKey] = useState(false);
 
   useEffect(() => {
     if (isSettingsOpen) {
-      setApiKeyDraft(settings.grokApiKey ?? '');
-      setModelDraft(settings.grokModel || 'grok-3-mini');
+      const savedKey = settings.grokApiKey ?? '';
+      const resolved = resolveEndpointAndModel(
+        resolveGrokApiKey(savedKey),
+        settings.grokModel
+      );
+      setApiKeyDraft(savedKey);
+      setModelDraft(resolved.model || 'qwen2.5:7b');
       setShowKey(false);
     }
   }, [isSettingsOpen, settings.grokApiKey, settings.grokModel]);
@@ -42,7 +51,8 @@ export function SettingsModal() {
   if (!isSettingsOpen) return null;
 
   const currencies: CurrencyCode[] = ['INR', 'USD', 'EUR'];
-  const hasActiveGrok = Boolean(resolveGrokApiKey(settings.grokApiKey));
+  const effectiveKey = resolveGrokApiKey(apiKeyDraft || settings.grokApiKey);
+  const hasRemoteKey = Boolean(effectiveKey);
   const hasEnvKey = Boolean(import.meta.env.VITE_XAI_API_KEY);
 
   return (
@@ -70,7 +80,7 @@ export function SettingsModal() {
               Preferences &amp; Data
             </h2>
             <p className="text-xs text-slate-500 dark:text-zinc-400">
-              Currency, appearance, Grok API, and ledger data
+              Currency, appearance, Ollama AI, and ledger data
             </p>
           </div>
           <button
@@ -110,28 +120,18 @@ export function SettingsModal() {
             </div>
           </div>
 
-          {/* Grok API Configuration */}
+          {/* AI Provider Configuration (Local Ollama by default) */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950">
             <div className="mb-3 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <KeyRound className="h-3.5 w-3.5 text-slate-600 dark:text-zinc-300" />
                 <span className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
-                  Groq / Grok API
+                  AI Assistant (Ollama / Optional API)
                 </span>
               </div>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                  hasActiveGrok
-                    ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
-                    : 'bg-slate-200/80 text-slate-600 dark:bg-zinc-800 dark:text-zinc-400'
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    hasActiveGrok ? 'bg-emerald-500' : 'bg-slate-400'
-                  }`}
-                />
-                {hasActiveGrok ? 'Connected' : 'Local fallback'}
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                {hasRemoteKey ? 'Remote API' : 'Local Ollama'}
               </span>
             </div>
 
@@ -141,7 +141,7 @@ export function SettingsModal() {
                   htmlFor="grok-api-key"
                   className="mb-1 block text-[11px] font-medium text-slate-600 dark:text-zinc-400"
                 >
-                  API Key {hasEnvKey && '(overriding .env key)'}
+                  Optional API Key {hasEnvKey && '(overriding .env key)'}
                 </label>
                 <div className="relative">
                   <input
@@ -149,7 +149,7 @@ export function SettingsModal() {
                     type={showKey ? 'text' : 'password'}
                     value={apiKeyDraft}
                     onChange={(e) => setApiKeyDraft(e.target.value)}
-                    placeholder="gsk_... or xai-..."
+                    placeholder="Leave empty for local Ollama (no key needed)"
                     autoComplete="off"
                     className="w-full rounded-lg border border-slate-200 bg-white py-2 pl-3 pr-9 font-mono text-xs text-slate-900 placeholder:text-slate-400 outline-none transition focus:border-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:focus:border-zinc-400"
                   />
@@ -191,16 +191,14 @@ export function SettingsModal() {
 
               <div className="flex items-center justify-between gap-2 pt-1">
                 <p className="text-[10px] leading-snug text-slate-400 dark:text-zinc-500">
-                  Stored locally in your browser. Or set{' '}
-                  <code className="font-mono">VITE_XAI_API_KEY</code> in{' '}
-                  <code className="font-mono">.env</code>.
+                  Uses local Ollama via <code className="font-mono">/api/ai/chat</code> by default.
                 </p>
                 <button
                   type="button"
                   onClick={() => updateGrokConfig(apiKeyDraft, modelDraft)}
                   className="shrink-0 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500"
                 >
-                  Save Key
+                  Save Settings
                 </button>
               </div>
             </div>

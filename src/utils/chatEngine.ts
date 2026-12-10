@@ -113,6 +113,21 @@ const CATEGORY_KEYWORDS: Record<Category, string[]> = {
     'dentist',
     'checkup',
   ],
+  Investments: [
+    'investment',
+    'investments',
+    'sip',
+    'nach',
+    'mutual fund',
+    'folio',
+    'cdsl',
+    'nsdl',
+    'shares',
+    'units',
+    'zerodha',
+    'groww',
+    'etf',
+  ],
   UPI: ['upi', 'phonepe', 'gpay', 'paytm', 'bhim'],
   Salary: ['salary', 'payroll', 'paycheck', 'stipend', 'bonus'],
   Freelance: ['freelance', 'client', 'invoice', 'consulting', 'gig', 'project'],
@@ -136,6 +151,7 @@ function detectPaymentMethod(text: string): PaymentMethod {
   const lower = text.toLowerCase();
   if (/\b(card|credit|debit|visa|mastercard)\b/.test(lower)) return 'Card';
   if (/\b(cash|wallet)\b/.test(lower)) return 'Cash';
+  if (/\b(bank\s*transfer|neft|imps|rtgs|nach)\b/.test(lower)) return 'Bank Transfer';
   return 'UPI';
 }
 

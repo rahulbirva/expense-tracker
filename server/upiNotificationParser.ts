@@ -1,8 +1,11 @@
+export type ParsedPaymentMethod = 'UPI' | 'Bank Transfer';
+
 export interface ParsedUpiExpense {
   matched: true;
   amount: number;
   merchant: string;
   category: string;
+  paymentMethod: ParsedPaymentMethod;
   rawText: string;
 }
 
@@ -13,7 +16,14 @@ export interface IgnoredUpiNotification {
 
 export type ParseUpiResult = ParsedUpiExpense | IgnoredUpiNotification;
 
+const INVESTMENT_KEYWORDS =
+  /\b(sip|nach|mutual\s*fund|mf\b|folio|cdsl|nsdl|allotted|units|shares|zerodha|groww|kuvera|coin\b|upstox|angel\s*one|cams|kfintech|amc\b|demat|nav\b|etf|elss|nifty|sensex|index\s*fund|equity\s*fund|liquid\s*fund|debt\s*fund|sbimf|hdfcmf|icicipru|nippon|mirae|parag\s*parikh|ppfas|axis\s*mf|kotak\s*mf|quant\s*mf|amfi)\b/i;
+
 const MERCHANT_CATEGORY_RULES: { category: string; pattern: RegExp }[] = [
+  {
+    category: 'Investments',
+    pattern: INVESTMENT_KEYWORDS,
+  },
   {
     category: 'Food',
     pattern:
@@ -42,8 +52,8 @@ const MERCHANT_CATEGORY_RULES: { category: string; pattern: RegExp }[] = [
 ];
 
 const IGNORE_PATTERNS: RegExp[] = [
-  // Incoming money / credits to user
-  /\b(received|money\s+received|sent\s+you|added\s+to\s+(?:your\s+)?(?:wallet|bank|account)|deposited\s+(?:in|into|to)|refund(?:ed)?)\b/i,
+  // Incoming money / credits to bank account
+  /\b(money\s+received|received\s+(?:₹|\u20B9|rs\.?|inr)|sent\s+you|added\s+to\s+(?:your\s+)?(?:wallet|bank|account)|deposited\s+(?:in|into|to)|refund(?:ed)?)\b/i,
   /\b(?:a\/c|acct|account|wallet|card)\b[^.\n]{0,40}\b(?:is\s+|has\s+been\s+)?credited\b/i,
   /^(?:₹|\u20B9|rs\.?|inr)\s*[\d,]+(?:\.\d{1,2})?\s+(?:is\s+|has\s+been\s+)?credited\b/i,
   // Payment requests / failures / reversals
@@ -53,24 +63,42 @@ const IGNORE_PATTERNS: RegExp[] = [
 ];
 
 const DEBIT_PATTERNS: RegExp[] = [
-  // "Paid ₹50 to Chai Point", "Paid ₹1,250.50 to Ramesh Kumar", "Sent ₹200 to Merchant Name",
-  // "Money Sent: ₹50 to Merchant", "Money sent: ₹500.00 to UPI ID xyz@okaxis"
-  /(?:^|\b)(?:you\s+(?:have\s+)?)?(?:money\s+sent|paid|sent|transferred)\s*(?::|-)?\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:to|towards|at|@)\s+(.+)/i,
+  // Investment / SIP / Mutual Fund allotment & NACH debit formats:
+  // "Allotted 45.2 units in HDFC Mid-Cap Fund for Rs.2,500..."
+  // "SIP of Rs.5,000 in Parag Parikh Flexi Cap Fund..." / "NACH debit of Rs.2000 towards Zerodha..."
+  /\b(?:allotted\s+[\d.,]+\s+(?:units|shares)\s+(?:in|of|under)\s+(.+?)\s+(?:for|of|worth|amount)\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?))/i,
+
+  // "SIP/NACH/Mutual Fund ... of Rs.X in/for/towards <Fund/Broker>"
+  /\b(?:sip|nach(?:\s+debit)?|mutual\s*fund|investment|purchase)\b[^.\n]{0,45}?\b(?:of|for|amount)?\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)(?:[^\n]*?\b(?:in|for|towards|to|at|via)\s+([^\n.;]+))?/i,
+
+  // Bank / Kotak / UPI SMS:
+  // "Sent Rs.1.00 from Kotak Bank A/c X0659 to PRAPTHI PRAVEEN HEGD on 10-12-26. UPI Ref 671016989277"
+  // "Paid ₹50 to Chai Point", "Sent ₹200 to Merchant Name", "Money sent: ₹500.00 to UPI ID xyz@okaxis"
+  /(?:^|\b)(?:you\s+(?:have\s+)?)?(?:money\s+sent|paid|sent|transferred)\s*(?::|-)?\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:from\s+[^.\n]*?\s+)?(?:to|towards|at|@)\s+(.+)/i,
 
   // "₹50 paid to Chai Point", "Rs. 200 sent to Merchant"
-  /(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:paid|sent|transferred)\s+(?:to|towards|at|@)\s+(.+)/i,
+  /(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:paid|sent|transferred)\s+(?:from\s+[^.\n]*?\s+)?(?:to|towards|at|@)\s+(.+)/i,
 
   // "Payment of ₹450 to Swiggy"
-  /\bpayment\s+(?:of\s+)?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:to|towards|at)\s+(.+)/i,
+  /\bpayment\s+(?:of\s+)?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:to|towards|at|for)\s+(.+)/i,
 
-  // Bank SMS: "Your A/c XX1234 is debited by Rs. 250.00 ..." / "debited for Rs 250 to VPA ..."
-  /\bdebited\s+(?:by|for|with)?\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)(?:[^\n]*?\b(?:to\s+(?:vpa|upi(?:\s+id)?)|to|info\s*:\s*upi\/)\s*([^\n.;]+))?/i,
+  // Bank SMS: "Your A/c XX1234 is debited by Rs. 250.00 ..." / "A/c X0659 debited for Rs 250 to ..."
+  /\bdebited\s+(?:by|for|with|of)?\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)(?:[^\n]*?\b(?:to\s+(?:vpa|upi(?:\s+id)?)|towards|at|for|to|info\s*:\s*upi\/)\s*([^\n.;]+))?/i,
 
-  // Bank SMS: "Rs 250 debited from A/c ... to VPA xyz@okaxis"
-  /(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:has\s+been\s+|is\s+)?debited\b(?:[^\n]*?\b(?:to\s+(?:vpa|upi(?:\s+id)?)|at|to|info\s*:\s*upi\/)\s*([^\n.;]+))?/i,
+  // Bank SMS: "Rs.250.00 debited from A/c XX1234 ... to VPA xyz@okaxis" / "Rs.500 debited from A/c ... on 10-12-26 to ..."
+  /(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:has\s+been\s+|is\s+)?debited\b(?:[^\n]*?\b(?:to\s+(?:vpa|upi(?:\s+id)?)|towards|at|for|to|info\s*:\s*upi\/)\s*([^\n.;]+))?/i,
+
+  // Card / Bank spent SMS: "INR 499.00 spent on HDFC Card XX4321 at Amazon on ..."
+  /(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:has\s+been\s+|was\s+)?spent\b(?:[^\n]*?\bon\s+(?:[^\n]*?\b)?card\b[^\n]*?)?(?:[^\n]*?\b(?:at|towards|to|for|on)\s+([^\n.;]+))?/i,
+
+  // Generic "spent INR 499 at Amazon"
+  /\bspent\s+(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)(?:[^\n]*?\bon\s+(?:[^\n]*?\b)?card\b[^\n]*?)?(?:[^\n]*?\b(?:at|towards|to|for|on)\s+([^\n.;]+))?/i,
 
   // Generic "UPI payment/txn of ₹200 to ..."
-  /\bupi\s+(?:txn|transaction|payment)\s+(?:of\s+)?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:to|at)\s+(.+)/i,
+  /\bupi\s+(?:txn|transaction|payment)\s+(?:of\s+)?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:to|at|for)\s+(.+)/i,
+
+  // Generic bank fallback when "debited" / "withdrawn" / "SIP" appears anywhere with an amount
+  /\b(?:debited|withdrawn)\b[^.\n]{0,60}?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i,
 ];
 
 function parseAmount(raw: string): number {
@@ -79,25 +107,54 @@ function parseAmount(raw: string): number {
   return Number.isFinite(value) ? Number(value.toFixed(2)) : 0;
 }
 
-function cleanMerchant(raw?: string): string {
-  if (!raw) return 'UPI Payment';
+export function inferNotificationPaymentMethod(
+  text: string
+): ParsedPaymentMethod {
+  if (
+    /\b(upi(?:\s*ref|\s*id|\s*txn)?|vpa|gpay|google\s*pay|phonepe|paytm|bhim)\b/i.test(
+      text
+    ) ||
+    /[a-z0-9._-]+@[a-z]{2,}/i.test(text)
+  ) {
+    return 'UPI';
+  }
+  if (
+    /\b(a\/c|acct|account|bank|card|neft|imps|rtgs|nach|ecs|sip|mutual\s*fund|folio|cdsl|nsdl|debited|withdrawn|atm|spent\s+on)\b/i.test(
+      text
+    )
+  ) {
+    return 'Bank Transfer';
+  }
+  return 'UPI';
+}
+
+function cleanMerchant(
+  raw: string | undefined,
+  fallbackLabel: string = 'Bank Debit'
+): string {
+  if (!raw) return fallbackLabel;
 
   let merchant = raw
     .trim()
     // Strip leading "UPI ID" / "VPA" labels
     .replace(/^(?:upi\s*id|vpa)\s*[:-]?\s*/i, '')
-    // Strip trailing bank/app metadata
+    // Strip trailing bank/app/date/security metadata
     .replace(
-      /\s+(?:via|using|through|from)\s+(?:phonepe|gpay|google\s*pay|paytm|bhim|upi|a\/c|acct|account)\b.*$/i,
+      /\s+(?:via|using|through|from)\s+(?:phonepe|gpay|google\s*pay|paytm|bhim|upi|nach|ecs|mandate|a\/c|acct|account)\b.*$/i,
       ''
     )
     .replace(
-      /\s+(?:on\s+\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|ref\s*(?:no)?\.?|utr\b|upi\s*ref\b|avl\.?\s*bal\b|bal\b).*$/i,
+      /\s+(?:on\s+\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|on\s+\d{1,2}\s+[a-z]{3,9}(?:\s+\d{2,4})?|ref\s*(?:no)?\.?|utr\b|upi\s*ref\b|avl\.?\s*bal\b|bal\b|folio(?:\s*no)?\.?|nav\b|not\s+you\b|if\s+not\b|call\s+\d+).*$/i,
       ''
     )
-    .replace(/\s+(?:is\s+)?(?:successful|completed|done)\b.*$/i, '')
+    .replace(/\s+(?:is\s+)?(?:successful|completed|done|processed)\b.*$/i, '')
     .replace(/[.;,:\s-]+$/g, '')
     .trim();
+
+  // Avoid keeping bare card/account references if they slipped in as merchant
+  if (/^(?:your\s+)?(?:hdfc|kotak|sbi|icici|axis)?\s*(?:bank\s*)?(?:card|a\/c|acct|account)\s*[x*\d]+$/i.test(merchant)) {
+    return fallbackLabel;
+  }
 
   // Handle "Info: UPI/SWIGGY/..." or "SWIGGY/order"
   if (/^upi\//i.test(merchant)) {
@@ -110,7 +167,7 @@ function cleanMerchant(raw?: string): string {
     }
   }
 
-  return merchant.slice(0, 100) || 'UPI Payment';
+  return merchant.slice(0, 100) || fallbackLabel;
 }
 
 export function categorizeUpiMerchant(
@@ -141,20 +198,38 @@ export function parseUpiNotification(
     return { matched: false, reason: 'Not a debit transaction' };
   }
 
+  const isInvestment = INVESTMENT_KEYWORDS.test(combined);
   for (const ignorePattern of IGNORE_PATTERNS) {
     if (ignorePattern.test(combined)) {
+      // Do not ignore mutual fund / SIP allotment notifications containing "units credited" unless it's a refund
+      if (isInvestment && !/\b(failed|declined|reversed|cancelled|canceled|refund)\b/i.test(combined)) {
+        continue;
+      }
       return { matched: false, reason: 'Not a debit transaction' };
     }
   }
 
-  for (const pattern of DEBIT_PATTERNS) {
+  const paymentMethod = inferNotificationPaymentMethod(combined);
+
+  for (let i = 0; i < DEBIT_PATTERNS.length; i++) {
+    const pattern = DEBIT_PATTERNS[i];
     const match = combined.match(pattern);
     if (!match) continue;
 
-    const amount = parseAmount(match[1]);
+    // Pattern 0 captures (merchant/fund, amount) in reverse order ("Allotted X units in <fund> for Rs.<amount>")
+    const rawAmount = i === 0 ? match[2] : match[1];
+    const rawMerchant = i === 0 ? match[1] : match[2];
+
+    const amount = parseAmount(rawAmount);
     if (amount <= 0) continue;
 
-    const merchant = cleanMerchant(match[2]);
+    const fallbackLabel = isInvestment
+      ? 'SIP / Investment'
+      : paymentMethod === 'UPI'
+        ? 'UPI Payment'
+        : 'Bank Debit';
+
+    const merchant = cleanMerchant(rawMerchant, fallbackLabel);
     const category = categorizeUpiMerchant(merchant, combined);
 
     return {
@@ -162,6 +237,7 @@ export function parseUpiNotification(
       amount,
       merchant,
       category,
+      paymentMethod,
       rawText: combined,
     };
   }

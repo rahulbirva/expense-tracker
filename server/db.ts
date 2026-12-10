@@ -4,7 +4,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export type TransactionType = 'expense' | 'income';
-export type PaymentMethod = 'UPI' | 'Card' | 'Cash';
+export type PaymentMethod = 'UPI' | 'Card' | 'Cash' | 'Bank Transfer';
 
 export interface ExpenseRecord {
   id: string;
@@ -71,7 +71,9 @@ function mapRow(row: ExpenseRow): ExpenseRecord {
     category: row.category,
     date: row.date,
     paymentMethod:
-      row.payment_method === 'Card' || row.payment_method === 'Cash'
+      row.payment_method === 'Card' ||
+      row.payment_method === 'Cash' ||
+      row.payment_method === 'Bank Transfer'
         ? row.payment_method
         : 'UPI',
     note: row.note,

@@ -13,36 +13,80 @@ import type { ChatActionResult, ChatMessage } from '../utils/chatEngine';
 import { formatCurrency, getMonthKey, getTodayISO } from '../utils/formatters';
 
 export const GROK_MODELS = [
-  { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B (Groq · Fast)', provider: 'groq' },
+  { id: 'qwen2.5:7b', label: 'Qwen 2.5 7B (Local Ollama)', provider: 'ollama' },
+  { id: 'llama3.1:latest', label: 'Llama 3.1 (Local Ollama)', provider: 'ollama' },
+  { id: 'llama3:latest', label: 'Llama 3 (Local Ollama)', provider: 'ollama' },
+  { id: 'mistral:latest', label: 'Mistral (Local Ollama)', provider: 'ollama' },
+  { id: 'phi3:latest', label: 'Phi 3 (Local Ollama)', provider: 'ollama' },
+  { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B (Groq)', provider: 'groq' },
   { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B (Groq)', provider: 'groq' },
-  { id: 'qwen/qwen3.8-27b', label: 'Qwen 3.8 27B (Groq)', provider: 'groq' },
   { id: 'grok-3-mini', label: 'Grok 3 Mini (xAI)', provider: 'xai' },
   { id: 'grok-3', label: 'Grok 3 (xAI)', provider: 'xai' },
-  { id: 'grok-2-latest', label: 'Grok 2 Latest (xAI)', provider: 'xai' },
 ] as const;
+
+export type AiProvider = 'ollama' | 'groq' | 'xai';
 
 export function resolveGrokApiKey(savedKey?: string): string {
   return (savedKey?.trim() || import.meta.env.VITE_XAI_API_KEY || '').trim();
 }
 
-export function detectProvider(apiKey: string): 'groq' | 'xai' {
-  return apiKey.startsWith('gsk_') ? 'groq' : 'xai';
+export function detectProvider(apiKey?: string): AiProvider {
+  const key = (apiKey || '').trim();
+  if (key.startsWith('gsk_')) return 'groq';
+  if (key.length > 0) return 'xai';
+  return 'ollama';
 }
 
-export function resolveEndpointAndModel(apiKey: string, preferredModel?: string): {
+function isCloudOnlyModel(model: string): boolean {
+  return (
+    model.startsWith('grok-') ||
+    model.startsWith('openai/') ||
+    model.startsWith('qwen/qwen3.8')
+  );
+}
+
+export function resolveEndpointAndModel(
+  apiKey?: string,
+  preferredModel?: string
+): {
   endpoint: string;
   model: string;
+  provider: AiProvider;
   providerLabel: string;
 } {
   const provider = detectProvider(apiKey);
   const envModel = (import.meta.env.VITE_GROK_MODEL || '').trim();
+  const envBase = (import.meta.env.VITE_GROK_BASE_URL || '').trim();
   const rawModel = (preferredModel?.trim() || envModel || '').trim();
+
+  if (provider === 'ollama') {
+    let endpoint = '/api/ai/chat';
+    if (
+      envBase &&
+      !envBase.includes('api.groq.com') &&
+      !envBase.includes('api.x.ai')
+    ) {
+      endpoint =
+        envBase.startsWith('/') || envBase.endsWith('/chat/completions')
+          ? envBase
+          : `${envBase.replace(/\/+$/, '')}/v1/chat/completions`;
+    }
+
+    const fallbackEnvModel =
+      envModel && !isCloudOnlyModel(envModel) ? envModel : 'qwen2.5:7b';
+    const model =
+      !rawModel || isCloudOnlyModel(rawModel) ? fallbackEnvModel : rawModel;
+
+    return { endpoint, model, provider, providerLabel: 'Ollama' };
+  }
 
   if (provider === 'groq') {
     const endpoint =
-      import.meta.env.VITE_GROK_BASE_URL &&
-      !import.meta.env.VITE_GROK_BASE_URL.includes('api.x.ai')
-        ? import.meta.env.VITE_GROK_BASE_URL
+      envBase &&
+      !envBase.includes('api.x.ai') &&
+      !envBase.startsWith('/api/ai/') &&
+      !envBase.includes('11434')
+        ? envBase
         : 'https://api.groq.com/openai/v1/chat/completions';
 
     const model =
@@ -50,19 +94,21 @@ export function resolveEndpointAndModel(apiKey: string, preferredModel?: string)
         ? 'openai/gpt-oss-20b'
         : rawModel;
 
-    return { endpoint, model, providerLabel: 'Groq' };
+    return { endpoint, model, provider, providerLabel: 'Groq' };
   }
 
   const endpoint =
-    import.meta.env.VITE_GROK_BASE_URL &&
-    !import.meta.env.VITE_GROK_BASE_URL.includes('api.groq.com')
-      ? import.meta.env.VITE_GROK_BASE_URL
+    envBase &&
+    !envBase.includes('api.groq.com') &&
+    !envBase.startsWith('/api/ai/') &&
+    !envBase.includes('11434')
+      ? envBase
       : 'https://api.x.ai/v1/chat/completions';
 
   const model =
     !rawModel || rawModel.startsWith('llama-') ? 'grok-3-mini' : rawModel;
 
-  return { endpoint, model, providerLabel: 'Grok' };
+  return { endpoint, model, provider, providerLabel: 'Grok' };
 }
 
 function buildFinanceContextSummary(
@@ -168,7 +214,7 @@ interface GrokChoice {
 }
 
 export async function askGrokFinance(params: {
-  apiKey: string;
+  apiKey?: string;
   model: string;
   history: ChatMessage[];
   userText: string;
@@ -176,8 +222,8 @@ export async function askGrokFinance(params: {
   budgets: BudgetMap;
   currency: CurrencyCode;
 }): Promise<ChatActionResult> {
-  const { apiKey, model: preferredModel, history, userText, transactions, budgets, currency } = params;
-  const { endpoint, model, providerLabel } = resolveEndpointAndModel(apiKey, preferredModel);
+  const { apiKey = '', model: preferredModel, history, userText, transactions, budgets, currency } = params;
+  const { endpoint, model, provider, providerLabel } = resolveEndpointAndModel(apiKey, preferredModel);
 
   const systemPrompt = `You are Tally Desk, a concise, practical personal finance assistant embedded inside a personal expense tracker.
 Keep replies brief, direct, and grounded in the user's real numbers below. Never use filler phrases, hype, or markdown walls of text.
@@ -187,31 +233,71 @@ USER LEDGER SNAPSHOT:
 ${buildFinanceContextSummary(transactions, budgets, currency)}`;
 
   const recentHistory = history
-    .filter((m) => m.text.trim().length > 0 && !m.text.startsWith('Grok API error:') && !m.text.startsWith('Groq API error:'))
+    .filter(
+      (m) =>
+        m.text.trim().length > 0 &&
+        !m.text.startsWith('Grok API error:') &&
+        !m.text.startsWith('Groq API error:') &&
+        !m.text.startsWith('Ollama error:')
+    )
     .slice(-8)
     .map((m) => ({
       role: m.role,
       content: m.text,
     }));
 
-  const response = await fetch(endpoint, {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+
+  const baseMessages = [
+    { role: 'system', content: systemPrompt },
+    ...recentHistory,
+    { role: 'user', content: userText },
+  ];
+
+  let response = await fetch(endpoint, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
+    headers,
     body: JSON.stringify({
       model,
       temperature: 0.3,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        ...recentHistory,
-        { role: 'user', content: userText },
-      ],
+      messages: baseMessages,
       tools: GROK_TOOLS,
       tool_choice: 'auto',
     }),
   });
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '');
+    if (
+      provider === 'ollama' &&
+      response.status === 400 &&
+      errBody.toLowerCase().includes('support tools')
+    ) {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          temperature: 0.3,
+          messages: baseMessages,
+        }),
+      });
+    } else {
+      let detail = `${providerLabel} API returned HTTP ${response.status}.`;
+      try {
+        const parsed = JSON.parse(errBody) as { error?: { message?: string } };
+        if (parsed.error?.message) detail = parsed.error.message;
+      } catch {
+        // ignore non-JSON error body
+      }
+      throw new Error(detail);
+    }
+  }
 
   if (!response.ok) {
     const errBody = await response.text().catch(() => '');

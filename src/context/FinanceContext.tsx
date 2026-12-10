@@ -140,8 +140,12 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   }, [transactions]);
 
   const syncFromServer = useCallback(
-    async (isInitial: boolean, showSpinner = false) => {
-      if (!isInitial && Date.now() - lastLocalMutationRef.current < 1500) {
+    async (isInitial: boolean, showSpinner = false, force = false) => {
+      if (
+        !isInitial &&
+        !force &&
+        Date.now() - lastLocalMutationRef.current < 1500
+      ) {
         return;
       }
 
@@ -149,7 +153,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       try {
         const remote = await expenseApiService.fetchAll();
 
-        if (!isInitial && Date.now() - lastLocalMutationRef.current < 1500) {
+        if (
+          !isInitial &&
+          !force &&
+          Date.now() - lastLocalMutationRef.current < 1500
+        ) {
           return;
         }
 
@@ -201,28 +209,69 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     await syncFromServer(false, true);
   }, [syncFromServer]);
 
-  // Initial load from GET /api/expenses + 4-second polling for live webhook updates
+  // Initial load + SSE real-time stream + 3.5s fallback polling + focus/visibility sync
   useEffect(() => {
     void syncFromServer(true);
+
+    let eventSource: EventSource | null = null;
+    if (typeof EventSource !== 'undefined') {
+      eventSource = new EventSource('/api/expenses/stream');
+      eventSource.addEventListener('expense', (event) => {
+        if (!initialSyncDoneRef.current) return;
+        try {
+          const payload = JSON.parse((event as MessageEvent).data) as {
+            action?: string;
+            expense?: Transaction;
+          };
+          if (
+            payload.action === 'ingested' &&
+            payload.expense &&
+            !knownIdsRef.current.has(payload.expense.id)
+          ) {
+            const incoming = payload.expense;
+            knownIdsRef.current.add(incoming.id);
+            setTransactions((prev) =>
+              prev.some((t) => t.id === incoming.id) ? prev : [incoming, ...prev]
+            );
+            const label =
+              incoming.merchant || incoming.note || incoming.category;
+            showToast({
+              message: `${incoming.source || 'SMS'} logged: ${formatCurrency(incoming.amount, settingsRef.current.currency)} • ${label}`,
+              variant: 'success',
+            });
+            return;
+          }
+        } catch {
+          // Fall through to full server sync
+        }
+        void syncFromServer(false, false, true);
+      });
+    }
 
     const intervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible' && initialSyncDoneRef.current) {
         void syncFromServer(false);
       }
-    }, 4000);
+    }, 3500);
 
-    const onFocus = () => {
-      if (initialSyncDoneRef.current) {
+    const onFocusOrVisible = () => {
+      if (
+        initialSyncDoneRef.current &&
+        document.visibilityState === 'visible'
+      ) {
         void syncFromServer(false);
       }
     };
-    window.addEventListener('focus', onFocus);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
 
     return () => {
+      eventSource?.close();
       window.clearInterval(intervalId);
-      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
-  }, [syncFromServer]);
+  }, [syncFromServer, showToast]);
 
   useEffect(() => {
     localStorageRepository.saveBudgets(budgets);
@@ -397,8 +446,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       }));
       showToast({
         message: grokApiKey.trim()
-          ? `Grok API connected (${grokModel})`
-          : 'Grok API key cleared (using local mode)',
+          ? `Remote API connected (${grokModel})`
+          : `Using local Ollama (${grokModel})`,
         variant: 'success',
       });
     },

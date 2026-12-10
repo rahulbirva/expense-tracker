@@ -57,10 +57,8 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const apiKey = resolveGrokApiKey(settings.grokApiKey);
-  const resolvedApi = apiKey
-    ? resolveEndpointAndModel(apiKey, settings.grokModel)
-    : null;
-  const activeModel = resolvedApi?.model || settings.grokModel || 'openai/gpt-oss-20b';
+  const resolvedApi = resolveEndpointAndModel(apiKey, settings.grokModel);
+  const activeModel = resolvedApi.model;
 
   useEffect(() => {
     if (isOpen) {
@@ -97,83 +95,72 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
     setMessages(nextHistory);
     setInput('');
 
-    // Use Grok API when configured, otherwise fall back to local parser
-    if (apiKey) {
-      setIsLoading(true);
-      try {
-        const result = await askGrokFinance({
-          apiKey,
-          model: activeModel,
-          history: messages,
-          userText: trimmed,
-          transactions,
-          budgets,
-          currency: settings.currency,
-        });
+    // Use local Ollama by default, or remote Groq/xAI when an API key is configured
+    setIsLoading(true);
+    try {
+      const result = await askGrokFinance({
+        apiKey,
+        model: activeModel,
+        history: messages,
+        userText: trimmed,
+        transactions,
+        budgets,
+        currency: settings.currency,
+      });
 
-        if (result.transactionToAdd) {
-          addTransaction(result.transactionToAdd);
-        }
-        if (result.budgetToUpdate) {
-          updateBudget(
-            result.budgetToUpdate.category,
-            result.budgetToUpdate.limit
-          );
-        }
-
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            timestamp: getTimeLabel(),
-            ...result.reply,
-          },
-        ]);
-      } catch (err) {
-        const errMessage =
-          err instanceof Error ? err.message : 'Unable to reach Grok API.';
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            timestamp: getTimeLabel(),
-            text: `Grok API error: ${errMessage}. Check your API key in Settings.`,
-          },
-        ]);
-      } finally {
-        setIsLoading(false);
+      if (result.transactionToAdd) {
+        addTransaction(result.transactionToAdd);
       }
+      if (result.budgetToUpdate) {
+        updateBudget(
+          result.budgetToUpdate.category,
+          result.budgetToUpdate.limit
+        );
+      }
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          timestamp: getTimeLabel(),
+          ...result.reply,
+        },
+      ]);
       return;
-    }
+    } catch (err) {
+      const errMessage =
+        err instanceof Error ? err.message : `Unable to reach ${resolvedApi.providerLabel}.`;
+      const localResult = processFinanceMessage(trimmed, {
+        transactions,
+        budgets,
+        currency: settings.currency,
+      });
 
-    // Local fallback mode
-    const localResult = processFinanceMessage(trimmed, {
-      transactions,
-      budgets,
-      currency: settings.currency,
-    });
+      if (localResult.transactionToAdd) {
+        addTransaction(localResult.transactionToAdd);
+      }
+      if (localResult.budgetToUpdate) {
+        updateBudget(
+          localResult.budgetToUpdate.category,
+          localResult.budgetToUpdate.limit
+        );
+      }
 
-    if (localResult.transactionToAdd) {
-      addTransaction(localResult.transactionToAdd);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: 'assistant',
+          timestamp: getTimeLabel(),
+          ...localResult.reply,
+          text: `${resolvedApi.providerLabel} unavailable (${errMessage}). Fallback reply:\n${localResult.reply.text}`,
+        },
+      ]);
+      return;
+    } finally {
+      setIsLoading(false);
     }
-    if (localResult.budgetToUpdate) {
-      updateBudget(
-        localResult.budgetToUpdate.category,
-        localResult.budgetToUpdate.limit
-      );
-    }
-
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        timestamp: getTimeLabel(),
-        ...localResult.reply,
-      },
-    ]);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -228,21 +215,11 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
                     }}
                     className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 transition hover:text-slate-900 dark:text-zinc-400 dark:hover:text-zinc-100"
                   >
-                    <span
-                      className={`h-1.5 w-1.5 rounded-full ${
-                        apiKey ? 'bg-emerald-500' : 'bg-amber-500'
-                      }`}
-                    />
-                    {apiKey && resolvedApi ? (
-                      <span>
-                        {resolvedApi.providerLabel} ({resolvedApi.model})
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 underline decoration-slate-300 underline-offset-2 dark:decoration-zinc-700">
-                        Local mode · Add API key
-                        <Settings2 className="h-3 w-3" />
-                      </span>
-                    )}
+                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    <span className="inline-flex items-center gap-1">
+                      {resolvedApi.providerLabel} ({resolvedApi.model})
+                      <Settings2 className="h-3 w-3" />
+                    </span>
                   </button>
                 </div>
               </div>
@@ -384,7 +361,7 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
                 value={input}
                 disabled={isLoading}
                 onChange={(e) => setInput(e.target.value)}
-                placeholder='Type "spent 280 lunch UPI" or ask Grok...'
+                placeholder={`Type "spent 280 lunch UPI" or ask ${resolvedApi.providerLabel}...`}
                 aria-label="Message Tally Desk"
                 className="flex-1 rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-900 placeholder:text-slate-400 outline-none transition focus:border-zinc-900 disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-zinc-400"
               />

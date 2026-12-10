@@ -5,6 +5,7 @@ import { ExpenseDatabase } from './db.js';
 const PORT = Number(process.env.PORT) || 3001;
 const DATABASE_PATH = process.env.DATABASE_PATH || 'data/expenses.db';
 const INGEST_API_KEY = process.env.INGEST_API_KEY || '';
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
 
 if (!INGEST_API_KEY) {
   console.warn(
@@ -13,7 +14,11 @@ if (!INGEST_API_KEY) {
 }
 
 const db = new ExpenseDatabase(DATABASE_PATH);
-const app = createApp({ db, ingestApiKey: INGEST_API_KEY });
+const app = createApp({
+  db,
+  ingestApiKey: INGEST_API_KEY,
+  ollamaBaseUrl: OLLAMA_BASE_URL,
+});
 
 const server = app.listen(PORT, () => {
   console.log(`Expense Tracker API listening on http://localhost:${PORT}`);

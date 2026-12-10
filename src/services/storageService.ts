@@ -57,7 +57,7 @@ export const localStorageRepository: FinanceRepository = {
       currency: 'INR',
       theme: 'light',
       grokApiKey: '',
-      grokModel: 'grok-3-mini',
+      grokModel: 'qwen2.5:7b',
     });
   },
 

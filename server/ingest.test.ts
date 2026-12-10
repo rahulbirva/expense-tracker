@@ -88,37 +88,43 @@ describe('POST /api/expenses/ingest', () => {
         payload: { title: 'PhonePe', body: 'Paid ₹50 to Chai Point', source: 'PhonePe' },
         expectedAmount: 50,
         expectedMerchant: 'Chai Point',
-        expectedCategory: 'UPI',
+        expectedCategory: 'Food',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: { title: '', body: 'Paid ₹1.00 to Local Kirana' },
         expectedAmount: 1,
         expectedMerchant: 'Local Kirana',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: { title: '', body: 'Money Sent: ₹50 to Merchant' },
         expectedAmount: 50,
         expectedMerchant: 'Merchant',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: { title: '', body: '₹75 paid to Blue Tokai' },
         expectedAmount: 75,
         expectedMerchant: 'Blue Tokai',
-        expectedCategory: 'UPI',
+        expectedCategory: 'Food',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: { title: 'PhonePe', body: 'Paid ₹120 to Swiggy' },
         expectedAmount: 120,
         expectedMerchant: 'Swiggy',
-        expectedCategory: 'UPI',
+        expectedCategory: 'Food',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: { title: '', body: 'Paid ₹1,250.50 to Ramesh Kumar' },
         expectedAmount: 1250.5,
         expectedMerchant: 'Ramesh Kumar',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: {
@@ -128,12 +134,14 @@ describe('POST /api/expenses/ingest', () => {
         expectedAmount: 500,
         expectedMerchant: 'xyz@okaxis',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: { title: 'Sent ₹200 to Merchant Name', body: '' },
         expectedAmount: 200,
         expectedMerchant: 'Merchant Name',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
       },
       {
         payload: {
@@ -142,8 +150,9 @@ describe('POST /api/expenses/ingest', () => {
           source: 'BankSMS',
         },
         expectedAmount: 250,
-        expectedMerchant: 'UPI Payment',
+        expectedMerchant: 'Bank Debit',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'Bank Transfer',
       },
       {
         payload: {
@@ -152,7 +161,63 @@ describe('POST /api/expenses/ingest', () => {
         },
         expectedAmount: 350,
         expectedMerchant: 'zomato@okicici',
+        expectedCategory: 'Food',
+        expectedPaymentMethod: 'UPI',
+      },
+      {
+        payload: {
+          title: 'Kotak Bank',
+          body: 'Sent Rs.1.00 from Kotak Bank A/c X0659 to PRAPTHI PRAVEEN HEGD on 10-12-26. UPI Ref 671016989277 Not you? Call 18002660',
+          source: 'KotakSMS',
+        },
+        expectedAmount: 1,
+        expectedMerchant: 'PRAPTHI PRAVEEN HEGD',
         expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
+      },
+      {
+        payload: {
+          title: 'HDFC Bank',
+          body: 'Rs.1,500.00 debited from A/c XX4321 to ARJUN VERMA on 10-12-26. Ref NEFT998877',
+          source: 'BankSMS',
+        },
+        expectedAmount: 1500,
+        expectedMerchant: 'ARJUN VERMA',
+        expectedCategory: 'UPI',
+        expectedPaymentMethod: 'Bank Transfer',
+      },
+      {
+        payload: {
+          title: 'Card Alert',
+          body: 'INR 499.00 spent on HDFC Card XX4321 at Amazon on 10-12-26.',
+          source: 'BankSMS',
+        },
+        expectedAmount: 499,
+        expectedMerchant: 'Amazon',
+        expectedCategory: 'Shopping',
+        expectedPaymentMethod: 'Bank Transfer',
+      },
+      {
+        payload: {
+          title: 'SIP Alert',
+          body: 'SIP of Rs.5,000 in Parag Parikh Flexi Cap Fund via NACH Folio 12345678 is processed.',
+          source: 'MFAlert',
+        },
+        expectedAmount: 5000,
+        expectedMerchant: 'Parag Parikh Flexi Cap Fund',
+        expectedCategory: 'Investments',
+        expectedPaymentMethod: 'Bank Transfer',
+      },
+      {
+        payload: {
+          title: 'CDSL Allotment',
+          body: 'Allotted 45.25 units in HDFC Mid-Cap Fund for Rs.2,500.00 Folio 998877',
+          source: 'CDSL',
+        },
+        expectedAmount: 2500,
+        expectedMerchant: 'HDFC Mid-Cap Fund',
+        expectedCategory: 'Investments',
+        expectedPaymentMethod: 'Bank Transfer',
       },
     ];
 
@@ -164,6 +229,7 @@ describe('POST /api/expenses/ingest', () => {
           amount: number;
           merchant: string;
           category: string;
+          paymentMethod: string;
           source: string;
           created_at: string;
         };
@@ -174,6 +240,7 @@ describe('POST /api/expenses/ingest', () => {
       assert.equal(res.body.expense.amount, c.expectedAmount);
       assert.equal(res.body.expense.merchant, c.expectedMerchant);
       assert.equal(res.body.expense.category, c.expectedCategory);
+      assert.equal(res.body.expense.paymentMethod, c.expectedPaymentMethod);
       assert.equal(
         res.body.expense.source,
         c.payload.source ?? 'PhonePe'
@@ -182,6 +249,50 @@ describe('POST /api/expenses/ingest', () => {
     }
 
     assert.equal(db.listExpenses().length, cases.length);
+  });
+
+  it('safely parses multi-line SMS JSON payloads with raw newlines and broadcasts SSE', async () => {
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/expenses/stream`, {
+      signal: sseController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // Read initial connected event
+    const initialChunk = await reader.read();
+    assert.ok(decoder.decode(initialChunk.value).includes('event: connected'));
+
+    // Raw JSON containing unescaped \r\n newlines inside the body string literal
+    const rawMultilineJson =
+      '{"title": "Kotak Bank",\r\n"body": "Sent Rs.125.00 from Kotak Bank A/c X0659\nto CHAI BITES\non 10-12-26. UPI Ref 671016989278"}';
+
+    const res = await fetch(`${baseUrl}/api/expenses/ingest`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': TEST_API_KEY,
+      },
+      body: rawMultilineJson,
+    });
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as {
+      status: string;
+      expense: { amount: number; merchant: string; paymentMethod: string; category: string };
+    };
+    assert.equal(body.status, 'saved');
+    assert.equal(body.expense.amount, 125);
+    assert.equal(body.expense.merchant, 'CHAI BITES');
+    assert.equal(body.expense.paymentMethod, 'UPI');
+    assert.equal(body.expense.category, 'Food');
+
+    const eventChunk = await reader.read();
+    const sseText = decoder.decode(eventChunk.value);
+    assert.ok(sseText.includes('event: expense'));
+    assert.ok(sseText.includes('CHAI BITES'));
+
+    sseController.abort();
   });
 
   it('ignores promotional, cashback, request, and credit notifications with 200', async () => {
@@ -259,5 +370,80 @@ describe('POST /api/expenses/ingest', () => {
     assert.equal(afterWindow.status, 200);
     assert.equal(afterWindow.body.status, 'saved');
     assert.equal(db.listExpenses().length, 4);
+  });
+});
+
+describe('Ollama AI proxy endpoints', () => {
+  it('forwards /api/ai/chat and /api/ai/models to local Ollama', async () => {
+    const receivedPaths: string[] = [];
+    const mockOllama = http.createServer((req, res) => {
+      receivedPaths.push(req.url ?? '');
+      if (req.url === '/api/tags') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'qwen2.5:7b' }] }));
+        return;
+      }
+      if (req.url === '/v1/chat/completions') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { content: 'Logged from Ollama.' } }],
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => {
+      mockOllama.listen(0, '127.0.0.1', () => resolve());
+    });
+    const ollamaAddr = mockOllama.address();
+    assert(ollamaAddr && typeof ollamaAddr === 'object');
+
+    const db = new ExpenseDatabase(':memory:');
+    const app = createApp({
+      db,
+      ingestApiKey: TEST_API_KEY,
+      ollamaBaseUrl: `http://127.0.0.1:${ollamaAddr.port}`,
+    });
+    const apiServer = http.createServer(app);
+    await new Promise<void>((resolve) => {
+      apiServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const apiAddr = apiServer.address();
+    assert(apiAddr && typeof apiAddr === 'object');
+    const apiUrl = `http://127.0.0.1:${apiAddr.port}`;
+
+    try {
+      const modelsRes = await fetch(`${apiUrl}/api/ai/models`);
+      assert.equal(modelsRes.status, 200);
+      const modelsBody = (await modelsRes.json()) as { models: string[] };
+      assert.deepEqual(modelsBody.models, ['qwen2.5:7b']);
+
+      const chatRes = await fetch(`${apiUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: 'qwen2.5:7b',
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      });
+      assert.equal(chatRes.status, 200);
+      const chatBody = (await chatRes.json()) as {
+        choices: Array<{ message: { content: string } }>;
+      };
+      assert.equal(chatBody.choices[0].message.content, 'Logged from Ollama.');
+      assert.deepEqual(receivedPaths, ['/api/tags', '/v1/chat/completions']);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        apiServer.close((err) => (err ? reject(err) : resolve()))
+      );
+      await new Promise<void>((resolve, reject) =>
+        mockOllama.close((err) => (err ? reject(err) : resolve()))
+      );
+      db.close();
+    }
   });
 });

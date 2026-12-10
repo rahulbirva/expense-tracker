@@ -6,6 +6,7 @@ import { parseUpiNotification } from './upiNotificationParser.js';
 export interface AppOptions {
   db: ExpenseDatabase;
   ingestApiKey: string;
+  ollamaBaseUrl?: string;
 }
 
 function isValidApiKey(provided: string | undefined, expected: string): boolean {
@@ -16,12 +17,179 @@ function isValidApiKey(provided: string | undefined, expected: string): boolean 
   return crypto.timingSafeEqual(a, b);
 }
 
-export function createApp({ db, ingestApiKey }: AppOptions) {
+function sanitizeControlCharsInJsonStrings(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+        out += ch;
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        out += ' ';
+        continue;
+      }
+      out += ch;
+    } else {
+      if (ch === '"') {
+        inString = true;
+      }
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function parsePaymentMethod(
+  raw: unknown,
+  fallback: 'UPI' | 'Card' | 'Cash' | 'Bank Transfer' = 'UPI'
+): 'UPI' | 'Card' | 'Cash' | 'Bank Transfer' {
+  if (
+    raw === 'UPI' ||
+    raw === 'Card' ||
+    raw === 'Cash' ||
+    raw === 'Bank Transfer'
+  ) {
+    return raw;
+  }
+  return fallback;
+}
+
+export function createApp({ db, ingestApiKey, ollamaBaseUrl }: AppOptions) {
   const app = express();
-  app.use(express.json());
+  const resolvedOllamaBaseUrl = (
+    ollamaBaseUrl ||
+    process.env.OLLAMA_BASE_URL ||
+    'http://127.0.0.1:11434'
+  ).replace(/\/+$/, '');
+
+  const sseClients = new Set<Response>();
+  const broadcastExpenseEvent = (
+    eventName: string,
+    data: Record<string, unknown>
+  ) => {
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      try {
+        client.write(frame);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  // Safe body parsing: handles standard JSON, multi-line SMS JSON with raw newlines, form, and plain text
+  app.use((req: Request, res: Response, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      next();
+      return;
+    }
+
+    const contentType = (req.header('content-type') || '').toLowerCase();
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const rawText = Buffer.concat(chunks).toString('utf8');
+      if (!rawText.trim()) {
+        req.body = {};
+        next();
+        return;
+      }
+
+      if (contentType.includes('application/x-www-form-urlencoded')) {
+        const params = new URLSearchParams(rawText);
+        const obj: Record<string, string> = {};
+        for (const [k, v] of params.entries()) {
+          obj[k] = v;
+        }
+        req.body = obj;
+        next();
+        return;
+      }
+
+      if (contentType.startsWith('text/')) {
+        try {
+          req.body = JSON.parse(sanitizeControlCharsInJsonStrings(rawText));
+        } catch {
+          req.body = { body: rawText };
+        }
+        next();
+        return;
+      }
+
+      try {
+        req.body = JSON.parse(rawText);
+      } catch {
+        try {
+          req.body = JSON.parse(sanitizeControlCharsInJsonStrings(rawText));
+        } catch {
+          res.status(400).json({ error: 'Invalid JSON payload' });
+          return;
+        }
+      }
+      next();
+    });
+    req.on('error', () => {
+      res.status(400).json({ error: 'Failed to read request body' });
+    });
+  });
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({ status: 'ok' });
+  });
+
+  app.get('/api/expenses/stream', (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    sseClients.add(res);
+    res.write('event: connected\ndata: {"status":"ok"}\n\n');
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(keepAlive);
+        sseClients.delete(res);
+      }
+    }, 25000);
+    keepAlive.unref?.();
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    });
   });
 
   /**
@@ -43,6 +211,7 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
         ? payload.source.trim()
         : 'PhonePe';
 
+    console.log('[ingest payload]', JSON.stringify(req.body));
     const parsed = parseUpiNotification(title, body);
     if (!parsed.matched) {
       res.status(200).json({
@@ -64,10 +233,12 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
       merchant: parsed.merchant,
       description: parsed.merchant,
       note: parsed.merchant,
-      category: 'UPI',
-      paymentMethod: 'UPI',
+      category: parsed.category,
+      paymentMethod: parsed.paymentMethod,
       source,
     });
+
+    broadcastExpenseEvent('expense', { action: 'ingested', expense });
 
     res.status(200).json({
       status: 'saved',
@@ -105,14 +276,12 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
       note: typeof body.note === 'string' ? body.note : '',
       category: typeof body.category === 'string' ? body.category : 'Other',
       date: typeof body.date === 'string' ? body.date : undefined,
-      paymentMethod:
-        body.paymentMethod === 'Card' || body.paymentMethod === 'Cash'
-          ? body.paymentMethod
-          : 'UPI',
+      paymentMethod: parsePaymentMethod(body.paymentMethod, 'UPI'),
       source: typeof body.source === 'string' ? body.source : 'manual',
       createdAt: typeof body.createdAt === 'string' ? body.createdAt : undefined,
     });
 
+    broadcastExpenseEvent('expense', { action: 'created', expense: saved });
     res.status(201).json({ transaction: saved });
   });
 
@@ -135,10 +304,7 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
           note: typeof item.note === 'string' ? item.note : '',
           category: typeof item.category === 'string' ? item.category : 'Other',
           date: typeof item.date === 'string' ? item.date : undefined,
-          paymentMethod:
-            item.paymentMethod === 'Card' || item.paymentMethod === 'Cash'
-              ? item.paymentMethod
-              : 'UPI',
+          paymentMethod: parsePaymentMethod(item.paymentMethod, 'UPI'),
           source: typeof item.source === 'string' ? item.source : 'csv',
           createdAt: typeof item.createdAt === 'string' ? item.createdAt : undefined,
         }))
@@ -148,6 +314,7 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
       db.replaceBudgets(req.body.budgets as Record<string, number>);
     }
 
+    broadcastExpenseEvent('expense', { action: 'bulk_created' });
     res.status(201).json({ transactions: saved });
   });
 
@@ -162,10 +329,8 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
       category: typeof body.category === 'string' ? body.category : undefined,
       date: typeof body.date === 'string' ? body.date : undefined,
       paymentMethod:
-        body.paymentMethod === 'Card' ||
-        body.paymentMethod === 'Cash' ||
-        body.paymentMethod === 'UPI'
-          ? body.paymentMethod
+        body.paymentMethod !== undefined
+          ? parsePaymentMethod(body.paymentMethod, 'UPI')
           : undefined,
     });
 
@@ -174,6 +339,7 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
       return;
     }
 
+    broadcastExpenseEvent('expense', { action: 'updated', expense: updated });
     res.json({ transaction: updated });
   });
 
@@ -183,11 +349,13 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
       res.status(404).json({ error: 'Transaction not found' });
       return;
     }
+    broadcastExpenseEvent('expense', { action: 'deleted', id: req.params.id });
     res.json({ deleted: true });
   });
 
   app.delete('/api/expenses', (_req: Request, res: Response) => {
     db.clearExpenses();
+    broadcastExpenseEvent('expense', { action: 'cleared' });
     res.json({ cleared: true });
   });
 
@@ -199,6 +367,59 @@ export function createApp({ db, ingestApiKey }: AppOptions) {
     }
     db.setBudget(req.params.category, limit);
     res.json({ category: req.params.category, limit });
+  });
+
+  // Local Ollama OpenAI-compatible proxy endpoints
+  app.get('/api/ai/models', async (_req: Request, res: Response) => {
+    try {
+      const upstream = await fetch(`${resolvedOllamaBaseUrl}/api/tags`);
+      if (!upstream.ok) {
+        res.status(502).json({
+          models: [],
+          error: `Ollama returned HTTP ${upstream.status}`,
+        });
+        return;
+      }
+      const data = (await upstream.json()) as {
+        models?: Array<{ name?: string }>;
+      };
+      const models = (data.models ?? [])
+        .map((m) => m.name)
+        .filter((name): name is string => Boolean(name));
+      res.json({ models });
+    } catch {
+      res.status(502).json({
+        models: [],
+        error: `Could not reach local Ollama at ${resolvedOllamaBaseUrl}. Start it with "ollama serve".`,
+      });
+    }
+  });
+
+  app.post('/api/ai/chat', async (req: Request, res: Response) => {
+    try {
+      const upstream = await fetch(
+        `${resolvedOllamaBaseUrl}/v1/chat/completions`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(req.body ?? {}),
+        }
+      );
+
+      const text = await upstream.text();
+      res.status(upstream.status);
+      try {
+        res.json(JSON.parse(text));
+      } catch {
+        res.json({ error: { message: text || `Ollama error (${upstream.status})` } });
+      }
+    } catch {
+      res.status(502).json({
+        error: {
+          message: `Could not connect to local Ollama at ${resolvedOllamaBaseUrl}. Make sure Ollama is running (ollama serve).`,
+        },
+      });
+    }
   });
 
   return app;

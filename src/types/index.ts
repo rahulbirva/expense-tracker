@@ -6,12 +6,13 @@ export type Category =
   | 'Bills'
   | 'Shopping'
   | 'Health'
+  | 'Investments'
   | 'UPI'
   | 'Salary'
   | 'Freelance'
   | 'Other';
 
-export type PaymentMethod = 'UPI' | 'Card' | 'Cash';
+export type PaymentMethod = 'UPI' | 'Card' | 'Cash' | 'Bank Transfer';
 
 export type CurrencyCode = 'INR' | 'USD' | 'EUR';
 
@@ -55,6 +56,7 @@ export const ALL_CATEGORIES: Category[] = [
   'Bills',
   'Shopping',
   'Health',
+  'Investments',
   'UPI',
   'Salary',
   'Freelance',
@@ -67,13 +69,14 @@ export const EXPENSE_CATEGORIES: Category[] = [
   'Bills',
   'Shopping',
   'Health',
+  'Investments',
   'UPI',
   'Other',
 ];
 
 export const INCOME_CATEGORIES: Category[] = ['Salary', 'Freelance', 'Other'];
 
-export const PAYMENT_METHODS: PaymentMethod[] = ['UPI', 'Card', 'Cash'];
+export const PAYMENT_METHODS: PaymentMethod[] = ['UPI', 'Card', 'Cash', 'Bank Transfer'];
 
 export const CURRENCY_CONFIG: Record<
   CurrencyCode,
@@ -90,6 +93,7 @@ export const CATEGORY_COLORS: Record<Category, string> = {
   Bills: '#991B1B',
   Shopping: '#EF4444',
   Health: '#525252',
+  Investments: '#15803D',
   UPI: '#B91C1C',
   Salary: '#0A0A0A',
   Freelance: '#404040',
