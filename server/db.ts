@@ -51,6 +51,7 @@ export interface UserRecord {
   name: string | null;
   passwordHash: string | null;
   webhookToken: string;
+  availableBalance: number;
   createdAt: string;
 }
 
@@ -59,8 +60,11 @@ export interface PublicUser {
   email: string;
   name: string | null;
   webhookToken: string;
+  availableBalance: number;
   createdAt: string;
 }
+
+export type BalanceUpdateMode = 'set' | 'add' | 'subtract';
 
 export interface CreateUserInput {
   id?: string;
@@ -68,7 +72,13 @@ export interface CreateUserInput {
   name?: string | null;
   passwordHash?: string | null;
   webhookToken: string;
+  availableBalance?: number;
   createdAt?: string;
+}
+
+function roundCurrency(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Number(value.toFixed(2));
 }
 
 export function toPublicUser(user: UserRecord): PublicUser {
@@ -77,6 +87,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
     email: user.email,
     name: user.name,
     webhookToken: user.webhookToken,
+    availableBalance: user.availableBalance,
     createdAt: user.createdAt,
   };
 }
@@ -124,6 +135,7 @@ function mapUserRow(row: Row): UserRecord {
         ? String(row.password_hash)
         : null,
     webhookToken: String(row.webhook_token ?? ''),
+    availableBalance: roundCurrency(Number(row.available_balance ?? 0)),
     createdAt: String(row.created_at ?? ''),
   };
 }
@@ -184,6 +196,7 @@ export class ExpenseDatabase {
           name TEXT,
           password_hash TEXT,
           webhook_token TEXT UNIQUE NOT NULL,
+          available_balance REAL NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL
         )`,
         `CREATE TABLE IF NOT EXISTS expenses (
@@ -211,11 +224,30 @@ export class ExpenseDatabase {
           limit_amount REAL NOT NULL,
           PRIMARY KEY (user_id, category)
         )`,
+        `CREATE TABLE IF NOT EXISTS balance_adjustments (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          mode TEXT NOT NULL CHECK (mode IN ('set', 'add', 'subtract')),
+          amount REAL NOT NULL,
+          delta REAL NOT NULL,
+          previous_balance REAL NOT NULL,
+          new_balance REAL NOT NULL,
+          note TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL
+        )`,
       ],
       'write'
     );
 
-    // Safely migrate pre-existing expenses tables missing user_id or upi_ref without PRAGMA
+    // Safely migrate pre-existing tables without PRAGMA
+    try {
+      await this.client.execute('SELECT available_balance FROM users LIMIT 1');
+    } catch {
+      await this.client.execute(
+        'ALTER TABLE users ADD COLUMN available_balance REAL DEFAULT 0'
+      );
+    }
+
     try {
       await this.client.execute('SELECT user_id FROM expenses LIMIT 1');
     } catch {
@@ -242,6 +274,8 @@ export class ExpenseDatabase {
           ON expenses (user_id, created_at DESC)`,
         `CREATE INDEX IF NOT EXISTS idx_expenses_user_upi_ref
           ON expenses (user_id, upi_ref)`,
+        `CREATE INDEX IF NOT EXISTS idx_balance_adjustments_user_created
+          ON balance_adjustments (user_id, created_at DESC)`,
       ],
       'write'
     );
@@ -255,14 +289,23 @@ export class ExpenseDatabase {
     const name = input.name?.trim() || null;
     const passwordHash = input.passwordHash ?? null;
     const webhookToken = input.webhookToken.trim();
+    const availableBalance = roundCurrency(input.availableBalance ?? 0);
     const createdAt = input.createdAt ?? new Date().toISOString();
 
     await this.client.execute({
       sql: `
-        INSERT INTO users (id, email, name, password_hash, webhook_token, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO users (id, email, name, password_hash, webhook_token, available_balance, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
       `,
-      args: [id, email, name, passwordHash, webhookToken, createdAt],
+      args: [
+        id,
+        email,
+        name,
+        passwordHash,
+        webhookToken,
+        availableBalance,
+        createdAt,
+      ],
     });
 
     return {
@@ -271,6 +314,7 @@ export class ExpenseDatabase {
       name,
       passwordHash,
       webhookToken,
+      availableBalance,
       createdAt,
     };
   }
@@ -329,6 +373,106 @@ export class ExpenseDatabase {
       passwordHash: null,
       webhookToken: ingestApiKey,
     });
+  }
+
+  // --- Available Balance Management ---
+  async getAvailableBalance(userId: string): Promise<number> {
+    await this.init();
+    const result = await this.client.execute({
+      sql: 'SELECT available_balance FROM users WHERE id = ? LIMIT 1',
+      args: [userId],
+    });
+    const raw = result.rows[0]?.available_balance;
+    return roundCurrency(Number(raw ?? 0));
+  }
+
+  private async applyBalanceDelta(
+    userId: string | null | undefined,
+    delta: number
+  ): Promise<number | null> {
+    if (!userId) return null;
+    const roundedDelta = roundCurrency(delta);
+    if (Math.abs(roundedDelta) < 0.005) {
+      return this.getAvailableBalance(userId);
+    }
+    await this.client.execute({
+      sql: `
+        UPDATE users
+        SET available_balance = ROUND(COALESCE(available_balance, 0) + ?, 2)
+        WHERE id = ?
+      `,
+      args: [roundedDelta, userId],
+    });
+    return this.getAvailableBalance(userId);
+  }
+
+  async updateAvailableBalance(
+    userId: string,
+    params: {
+      mode: BalanceUpdateMode;
+      amount: number;
+      note?: string;
+    }
+  ): Promise<{
+    available_balance: number;
+    previous_balance: number;
+    delta: number;
+  }> {
+    await this.init();
+    const previousBalance = await this.getAvailableBalance(userId);
+    const cleanAmount = roundCurrency(params.amount);
+    let newBalance = previousBalance;
+    let delta = 0;
+
+    if (params.mode === 'set') {
+      newBalance = cleanAmount;
+      delta = roundCurrency(newBalance - previousBalance);
+    } else if (params.mode === 'add') {
+      delta = cleanAmount;
+      newBalance = roundCurrency(previousBalance + delta);
+    } else {
+      delta = roundCurrency(-cleanAmount);
+      newBalance = roundCurrency(previousBalance + delta);
+    }
+
+    const note = (params.note ?? '').trim().slice(0, 200);
+    const adjustmentId = crypto.randomUUID();
+    const createdAt = new Date().toISOString();
+
+    await this.client.batch(
+      [
+        {
+          sql: 'UPDATE users SET available_balance = ? WHERE id = ?',
+          args: [newBalance, userId],
+        },
+        {
+          sql: `
+            INSERT INTO balance_adjustments (
+              id, user_id, mode, amount, delta, previous_balance, new_balance, note, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+          args: [
+            adjustmentId,
+            userId,
+            params.mode,
+            cleanAmount,
+            delta,
+            previousBalance,
+            newBalance,
+            note,
+            createdAt,
+          ],
+        },
+      ],
+      'write'
+    );
+
+    return {
+      available_balance: newBalance,
+      previous_balance: previousBalance,
+      delta,
+    };
   }
 
   async listExpenses(userId?: string): Promise<ExpenseRecord[]> {
@@ -458,6 +602,9 @@ export class ExpenseDatabase {
       ],
     });
 
+    const signedDelta = type === 'income' ? amount : -amount;
+    await this.applyBalanceDelta(userId, signedDelta);
+
     return {
       id,
       userId,
@@ -486,6 +633,23 @@ export class ExpenseDatabase {
     const now = new Date();
     const created: ExpenseRecord[] = [];
     const statements: InStatement[] = [];
+    const providedIds = inputs
+      .map((i) => i.id)
+      .filter((id): id is string => Boolean(id));
+    const existingIds = new Set<string>();
+
+    if (providedIds.length > 0) {
+      const placeholders = providedIds.map(() => '?').join(', ');
+      const existingRes = await this.client.execute({
+        sql: `SELECT id FROM expenses WHERE id IN (${placeholders})`,
+        args: providedIds,
+      });
+      for (const row of existingRes.rows) {
+        if (row.id) existingIds.add(String(row.id));
+      }
+    }
+
+    const deltaByUser = new Map<string, number>();
 
     for (const input of inputs) {
       const id = input.id ?? crypto.randomUUID();
@@ -506,6 +670,15 @@ export class ExpenseDatabase {
       const source = (input.source ?? 'manual').trim() || 'manual';
       const upiRef = input.upiRef?.trim() || null;
       const createdAt = input.createdAt ?? now.toISOString();
+
+      if (userId && !existingIds.has(id)) {
+        const signed = type === 'income' ? amount : -amount;
+        deltaByUser.set(
+          userId,
+          roundCurrency((deltaByUser.get(userId) ?? 0) + signed)
+        );
+        existingIds.add(id);
+      }
 
       statements.push({
         sql: `
@@ -551,6 +724,9 @@ export class ExpenseDatabase {
     }
 
     await this.client.batch(statements, 'write');
+    for (const [uid, netDelta] of deltaByUser.entries()) {
+      await this.applyBalanceDelta(uid, netDelta);
+    }
     return created;
   }
 
@@ -638,6 +814,12 @@ export class ExpenseDatabase {
       });
     }
 
+    const oldSigned =
+      mapped.type === 'income' ? mapped.amount : -mapped.amount;
+    const newSigned = type === 'income' ? amount : -amount;
+    const balanceDelta = roundCurrency(newSigned - oldSigned);
+    await this.applyBalanceDelta(mapped.userId, balanceDelta);
+
     return {
       id,
       userId: mapped.userId,
@@ -658,6 +840,18 @@ export class ExpenseDatabase {
 
   async deleteExpense(id: string, userId?: string): Promise<boolean> {
     await this.init();
+    const existingRes = userId
+      ? await this.client.execute({
+          sql: 'SELECT id, user_id, type, amount FROM expenses WHERE id = ? AND user_id = ? LIMIT 1',
+          args: [id, userId],
+        })
+      : await this.client.execute({
+          sql: 'SELECT id, user_id, type, amount FROM expenses WHERE id = ? LIMIT 1',
+          args: [id],
+        });
+    const existingRow = existingRes.rows[0];
+    if (!existingRow) return false;
+
     const result = userId
       ? await this.client.execute({
           sql: 'DELETE FROM expenses WHERE id = ? AND user_id = ?',
@@ -667,16 +861,35 @@ export class ExpenseDatabase {
           sql: 'DELETE FROM expenses WHERE id = ?',
           args: [id],
         });
-    return Number(result.rowsAffected) > 0;
+
+    const deleted = Number(result.rowsAffected) > 0;
+    if (deleted) {
+      const targetUserId =
+        existingRow.user_id !== null && existingRow.user_id !== undefined
+          ? String(existingRow.user_id)
+          : null;
+      const rowType = existingRow.type === 'income' ? 'income' : 'expense';
+      const rowAmount = Number(existingRow.amount ?? 0);
+      const reverseDelta = rowType === 'income' ? -rowAmount : rowAmount;
+      await this.applyBalanceDelta(targetUserId, reverseDelta);
+    }
+
+    return deleted;
   }
 
   async clearExpenses(userId?: string): Promise<void> {
     await this.init();
     if (userId) {
+      const rows = await this.listExpenses(userId);
+      let reverseDelta = 0;
+      for (const tx of rows) {
+        reverseDelta += tx.type === 'income' ? -tx.amount : tx.amount;
+      }
       await this.client.execute({
         sql: 'DELETE FROM expenses WHERE user_id = ?',
         args: [userId],
       });
+      await this.applyBalanceDelta(userId, reverseDelta);
       return;
     }
     await this.client.execute('DELETE FROM expenses');

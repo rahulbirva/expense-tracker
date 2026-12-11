@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import { createClient } from '@libsql/client';
 import { createApp } from './app.js';
 import { signAuthToken } from './auth.js';
 import { ExpenseDatabase, normalizeTursoUrl } from './db.js';
@@ -989,6 +991,442 @@ describe('Ollama AI proxy endpoints', () => {
           mockGroq.close((err) => (err ? reject(err) : resolve()))
         ),
       ]);
+    }
+  });
+});
+
+describe('Available balance management & AI tool-calling assistant', () => {
+  it('migrates legacy users table and auto-adjusts available_balance across balance & transaction endpoints', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ledgerflow-bal-'));
+    const legacyDbFile = path.join(tmpDir, 'legacy.db');
+    const prevUrl = process.env.TURSO_DATABASE_URL;
+    const prevToken = process.env.TURSO_AUTH_TOKEN;
+    delete process.env.TURSO_DATABASE_URL;
+    delete process.env.TURSO_AUTH_TOKEN;
+
+    // Seed a legacy users table missing available_balance
+    const rawClient = createClient({ url: pathToFileURL(legacyDbFile).href });
+    await rawClient.execute(`
+      CREATE TABLE users (
+        id TEXT PRIMARY KEY,
+        email TEXT UNIQUE NOT NULL,
+        name TEXT,
+        password_hash TEXT,
+        webhook_token TEXT UNIQUE NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
+    await rawClient.execute({
+      sql: `INSERT INTO users (id, email, name, password_hash, webhook_token, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      args: [
+        'legacy-u1',
+        'legacy@example.com',
+        'Legacy User',
+        null,
+        'lf_live_legacy123',
+        new Date().toISOString(),
+      ],
+    });
+    rawClient.close();
+
+    const db = new ExpenseDatabase(`file:${legacyDbFile}`);
+    await db.init();
+    const app = createApp({ db });
+    const server = http.createServer(app);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address();
+    assert(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const token = signAuthToken({
+        id: 'legacy-u1',
+        email: 'legacy@example.com',
+      });
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      };
+
+      const initialBalRes = await fetch(`${baseUrl}/api/balance`, {
+        headers: authHeaders,
+      });
+      assert.equal(initialBalRes.status, 200);
+      assert.deepEqual(await initialBalRes.json(), { available_balance: 0 });
+
+      const setBalRes = await fetch(`${baseUrl}/api/balance`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({ mode: 'set', amount: 10000, note: 'Opening' }),
+      });
+      assert.equal(setBalRes.status, 200);
+      assert.equal((await setBalRes.json()).available_balance, 10000);
+
+      const addBalRes = await fetch(`${baseUrl}/api/balance`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({ mode: 'add', amount: 2500, note: 'Pocket money' }),
+      });
+      assert.equal(addBalRes.status, 200);
+      assert.equal((await addBalRes.json()).available_balance, 12500);
+
+      const subBalRes = await fetch(`${baseUrl}/api/balance`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({ mode: 'subtract', amount: 500, note: 'Cash out' }),
+      });
+      assert.equal(subBalRes.status, 200);
+      assert.equal((await subBalRes.json()).available_balance, 12000);
+
+      // Creating an expense subtracts from available_balance
+      const createRes = await fetch(`${baseUrl}/api/expenses`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          type: 'expense',
+          amount: 150,
+          category: 'Food',
+          note: 'Chai Point',
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const createdJson = (await createRes.json()) as {
+        transaction: { id: string };
+        available_balance: number;
+      };
+      assert.equal(createdJson.available_balance, 11850);
+
+      // Ingesting UPI SMS also deducts from user's available_balance
+      const ingestRes = await postIngest<{
+        status: string;
+        available_balance: number;
+      }>(
+        baseUrl,
+        { title: 'PhonePe', body: 'Paid ₹50 to Local Stall' },
+        'lf_live_legacy123'
+      );
+      assert.equal(ingestRes.status, 200);
+      assert.equal(ingestRes.body.status, 'saved');
+      assert.equal(ingestRes.body.available_balance, 11800);
+
+      // Updating expense amount from 150 -> 100 via PATCH refunds 50
+      const patchRes = await fetch(
+        `${baseUrl}/api/expenses/${createdJson.transaction.id}`,
+        {
+          method: 'PATCH',
+          headers: authHeaders,
+          body: JSON.stringify({ amount: 100 }),
+        }
+      );
+      assert.equal(patchRes.status, 200);
+      assert.equal((await patchRes.json()).available_balance, 11850);
+
+      // Deleting expense (100) refunds 100
+      const delRes = await fetch(
+        `${baseUrl}/api/expenses/${createdJson.transaction.id}`,
+        {
+          method: 'DELETE',
+          headers: authHeaders,
+        }
+      );
+      assert.equal(delRes.status, 200);
+      assert.equal((await delRes.json()).available_balance, 11950);
+
+      // GET /api/expenses includes updated available_balance
+      const listRes = await fetch(`${baseUrl}/api/expenses`, {
+        headers: authHeaders,
+      });
+      assert.equal((await listRes.json()).available_balance, 11950);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+      db.close();
+      if (prevUrl !== undefined) process.env.TURSO_DATABASE_URL = prevUrl;
+      if (prevToken !== undefined) process.env.TURSO_AUTH_TOKEN = prevToken;
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Ignore transient Windows WAL handle lock
+      }
+    }
+  });
+
+  it('executes native tool_calls and JSON-fallback actions via POST /api/ai/assistant', async () => {
+    const capturedPrompts: string[] = [];
+    let callPhase = 0;
+
+    const mockAiServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          messages?: Array<{ role: string; content: string }>;
+          tools?: unknown[];
+        };
+        const sysMsg = body.messages?.find((m) => m.role === 'system')?.content ?? '';
+        capturedPrompts.push(sysMsg);
+
+        // Turn returning tool_outputs (no `tools` field on follow-up turn)
+        const hasToolRole = body.messages?.some((m) => m.role === 'tool');
+        if (hasToolRole) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              model: 'llama-3.1-8b-instant',
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: 'All ledger updates and budget changes applied.',
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        callPhase += 1;
+        if (callPhase === 1) {
+          // 1. Native OpenAI tool_calls exercising set_balance, adjust_balance, add_transaction, set_budget
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              model: 'llama-3.1-8b-instant',
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'tc_1',
+                        type: 'function',
+                        function: {
+                          name: 'set_balance',
+                          arguments: JSON.stringify({ amount: 12500 }),
+                        },
+                      },
+                      {
+                        id: 'tc_2',
+                        type: 'function',
+                        function: {
+                          name: 'adjust_balance',
+                          arguments: JSON.stringify({ delta: 2000, reason: 'Pocket money' }),
+                        },
+                      },
+                      {
+                        id: 'tc_3',
+                        type: 'function',
+                        function: {
+                          name: 'add_transaction',
+                          arguments: JSON.stringify({
+                            type: 'expense',
+                            amount: 120,
+                            merchant: 'Chai Point',
+                            category: 'Food',
+                            notes: 'Morning tea',
+                          }),
+                        },
+                      },
+                      {
+                        id: 'tc_4',
+                        type: 'function',
+                        function: {
+                          name: 'set_budget',
+                          arguments: JSON.stringify({ category: 'Food', limit: 6000 }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        if (callPhase === 2) {
+          // 2. Native tool_calls updating by merchant match, deleting an expense, and querying summary
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              model: 'llama-3.1-8b-instant',
+              choices: [
+                {
+                  message: {
+                    role: 'assistant',
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'tc_5',
+                        type: 'function',
+                        function: {
+                          name: 'update_transaction',
+                          arguments: JSON.stringify({
+                            match_merchant: 'Chai Point',
+                            amount: 60,
+                          }),
+                        },
+                      },
+                      {
+                        id: 'tc_6',
+                        type: 'function',
+                        function: {
+                          name: 'query_summary',
+                          arguments: JSON.stringify({ timeframe: 'month' }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+
+        if (callPhase === 3 && Array.isArray(body.tools)) {
+          // 3a. Simulate small Ollama model rejecting `tools` parameter with HTTP 400
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              error: { message: 'phi3 does not support tools' },
+            })
+          );
+          return;
+        }
+
+        // 3b. JSON action fallback response when retried without `tools`
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            model: 'phi3:latest',
+            choices: [
+              {
+                message: {
+                  role: 'assistant',
+                  content: JSON.stringify({
+                    tool: 'delete_transaction',
+                    arguments: { match_merchant: 'Chai Point' },
+                    reply: 'Removed your last Chai Point entry and refunded ₹60.',
+                  }),
+                },
+              },
+            ],
+          })
+        );
+      });
+    });
+
+    await new Promise<void>((r) => mockAiServer.listen(0, '127.0.0.1', () => r()));
+    const aiAddr = mockAiServer.address();
+    assert(aiAddr && typeof aiAddr === 'object');
+
+    const db = new ExpenseDatabase(':memory:');
+    await db.init();
+    const app = createApp({
+      db,
+      ollamaBaseUrl: `http://127.0.0.1:${aiAddr.port}`,
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address();
+    assert(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'ai-user@example.com',
+          password: 'Password123!',
+          name: 'AI Tester',
+        }),
+      });
+      const regJson = (await regRes.json()) as {
+        token: string;
+        user: { id: string };
+      };
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${regJson.token}`,
+      };
+
+      // Turn 1: set 12500 + add 2000 - 120 Chai Point + Food budget 6000 => 14380
+      const turn1 = await fetch(`${baseUrl}/api/ai/assistant`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          message: 'Set balance to 12500, add 2000 pocket money, log 120 Chai Point, Food cap 6000',
+          currency: 'INR',
+        }),
+      });
+      assert.equal(turn1.status, 200);
+      const t1Json = (await turn1.json()) as {
+        reply: string;
+        mutatingActionExecuted: boolean;
+        updatedBalance: number;
+        actions: Array<{ tool: string }>;
+      };
+      assert.equal(t1Json.mutatingActionExecuted, true);
+      assert.equal(t1Json.updatedBalance, 14380);
+      assert.equal(t1Json.actions.length, 4);
+      assert.equal(t1Json.reply, 'All ledger updates and budget changes applied.');
+      assert.deepEqual(await db.getBudgets(regJson.user.id), { Food: 6000 });
+
+      // Turn 2: update last Chai Point 120 -> 60 (refunds 60 => 14440) + query_summary
+      const turn2 = await fetch(`${baseUrl}/api/ai/assistant`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          message: 'Change my last Chai Point expense to 60 and summarize this month',
+          currency: 'INR',
+        }),
+      });
+      assert.equal(turn2.status, 200);
+      const t2Json = (await turn2.json()) as {
+        mutatingActionExecuted: boolean;
+        updatedBalance: number;
+        stats?: Array<{ label: string; value: string }>;
+      };
+      assert.equal(t2Json.mutatingActionExecuted, true);
+      assert.equal(t2Json.updatedBalance, 14440);
+      assert.ok(t2Json.stats?.some((s) => s.label === 'Available Balance'));
+      // Verify system prompt snapshot injected live balance & recent Chai Point tx
+      assert.ok(capturedPrompts.some((p) => p.includes('14380') && p.includes('Chai Point')));
+
+      // Turn 3: HTTP 400 tools unsupported fallback -> JSON action delete_transaction refunds 60 => 14500
+      const turn3 = await fetch(`${baseUrl}/api/ai/assistant`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          message: 'Delete my last Chai Point order',
+          currency: 'INR',
+        }),
+      });
+      assert.equal(turn3.status, 200);
+      const t3Json = (await turn3.json()) as {
+        reply: string;
+        mutatingActionExecuted: boolean;
+        updatedBalance: number;
+      };
+      assert.equal(t3Json.mutatingActionExecuted, true);
+      assert.equal(t3Json.updatedBalance, 14500);
+      assert.equal(t3Json.reply, 'Removed your last Chai Point entry and refunded ₹60.');
+      assert.equal((await db.listExpenses(regJson.user.id)).length, 0);
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve, reject) =>
+          server.close((err) => (err ? reject(err) : resolve()))
+        ),
+        new Promise<void>((resolve, reject) =>
+          mockAiServer.close((err) => (err ? reject(err) : resolve()))
+        ),
+      ]);
+      db.close();
     }
   });
 });

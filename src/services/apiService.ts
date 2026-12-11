@@ -1,5 +1,13 @@
 import { Capacitor } from '@capacitor/core';
-import type { AuthUser, BudgetMap, Category, Transaction } from '../types';
+import type {
+  AssistantChatResponse,
+  AuthUser,
+  BalanceUpdateMode,
+  BudgetMap,
+  Category,
+  CurrencyCode,
+  Transaction,
+} from '../types';
 import { localStorageRepository } from './storageService';
 
 const RAW_VITE_API_URL = (import.meta.env.VITE_API_URL || '')
@@ -51,6 +59,7 @@ export class ApiHttpError extends Error {
 interface ExpensesPayload {
   transactions: Transaction[];
   budgets: BudgetMap;
+  available_balance?: number;
 }
 
 interface AuthSessionPayload {
@@ -133,18 +142,26 @@ export const expenseApiService = {
     return requestJson<ExpensesPayload>('/api/expenses');
   },
 
-  createTransaction(transaction: Transaction): Promise<{ transaction: Transaction }> {
-    return requestJson<{ transaction: Transaction }>('/api/expenses', {
-      method: 'POST',
-      body: JSON.stringify(transaction),
-    });
+  createTransaction(
+    transaction: Transaction
+  ): Promise<{ transaction: Transaction; available_balance?: number }> {
+    return requestJson<{ transaction: Transaction; available_balance?: number }>(
+      '/api/expenses',
+      {
+        method: 'POST',
+        body: JSON.stringify(transaction),
+      }
+    );
   },
 
   createTransactionsBulk(
     transactions: Transaction[],
     budgets?: BudgetMap
-  ): Promise<{ transactions: Transaction[] }> {
-    return requestJson<{ transactions: Transaction[] }>('/api/expenses/bulk', {
+  ): Promise<{ transactions: Transaction[]; available_balance?: number }> {
+    return requestJson<{
+      transactions: Transaction[];
+      available_balance?: number;
+    }>('/api/expenses/bulk', {
       method: 'POST',
       body: JSON.stringify({ transactions, budgets }),
     });
@@ -153,22 +170,56 @@ export const expenseApiService = {
   updateTransaction(
     id: string,
     transaction: Partial<Transaction>
-  ): Promise<{ transaction: Transaction }> {
-    return requestJson<{ transaction: Transaction }>(`/api/expenses/${encodeURIComponent(id)}`, {
+  ): Promise<{ transaction: Transaction; available_balance?: number }> {
+    return requestJson<{
+      transaction: Transaction;
+      available_balance?: number;
+    }>(`/api/expenses/${encodeURIComponent(id)}`, {
       method: 'PUT',
       body: JSON.stringify(transaction),
     });
   },
 
-  deleteTransaction(id: string): Promise<{ deleted: boolean }> {
-    return requestJson<{ deleted: boolean }>(`/api/expenses/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    });
+  deleteTransaction(
+    id: string
+  ): Promise<{ deleted: boolean; available_balance?: number }> {
+    return requestJson<{ deleted: boolean; available_balance?: number }>(
+      `/api/expenses/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+      }
+    );
   },
 
-  clearAll(): Promise<{ cleared: boolean }> {
-    return requestJson<{ cleared: boolean }>('/api/expenses', {
-      method: 'DELETE',
+  clearAll(): Promise<{ cleared: boolean; available_balance?: number }> {
+    return requestJson<{ cleared: boolean; available_balance?: number }>(
+      '/api/expenses',
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  fetchBalance(): Promise<{ available_balance: number }> {
+    return requestJson<{ available_balance: number }>('/api/balance');
+  },
+
+  updateBalance(payload: {
+    mode: BalanceUpdateMode;
+    amount: number;
+    note?: string;
+  }): Promise<{
+    available_balance: number;
+    previous_balance: number;
+    delta: number;
+  }> {
+    return requestJson<{
+      available_balance: number;
+      previous_balance: number;
+      delta: number;
+    }>('/api/balance', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     });
   },
 
@@ -182,12 +233,27 @@ export const expenseApiService = {
   testIngestSms(): Promise<{
     status: string;
     expense?: Transaction;
+    available_balance?: number;
   }> {
-    return requestJson<{ status: string; expense?: Transaction }>(
-      '/api/expenses/test-ingest',
-      {
-        method: 'POST',
-      }
-    );
+    return requestJson<{
+      status: string;
+      expense?: Transaction;
+      available_balance?: number;
+    }>('/api/expenses/test-ingest', {
+      method: 'POST',
+    });
+  },
+
+  askAssistant(payload: {
+    message: string;
+    history: Array<{ role: string; text: string }>;
+    currency: CurrencyCode;
+    model?: string;
+    apiKey?: string;
+  }): Promise<AssistantChatResponse> {
+    return requestJson<AssistantChatResponse>('/api/ai/assistant', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
 };

@@ -1,3 +1,4 @@
+import { PencilLine, Wallet } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { formatCurrency } from '../utils/formatters';
 import { AnalyticsCharts } from './AnalyticsCharts';
@@ -48,7 +49,7 @@ interface DashboardProps {
 }
 
 export function Dashboard({ activeTab }: DashboardProps) {
-  const { kpi, settings } = useFinance();
+  const { kpi, settings, availableBalance, openBalanceModal } = useFinance();
 
   const currentMonthLabel = new Date().toLocaleDateString('en-US', {
     month: 'long',
@@ -140,6 +141,44 @@ export function Dashboard({ activeTab }: DashboardProps) {
           </p>
         </div>
       </div>
+
+      {/* Prominent Available Balance Card */}
+      <section
+        aria-label="Available balance"
+        className="flex flex-col justify-between gap-4 rounded-xl border border-[var(--lf-border)] bg-[var(--lf-surface)] p-4 sm:flex-row sm:items-center sm:p-6"
+      >
+        <div className="flex items-start gap-4">
+          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-red-600/10 text-[var(--lf-accent)]">
+            <Wallet className="h-6 w-6" />
+          </div>
+          <div>
+            <p className="text-xs font-semibold uppercase tracking-wider text-[var(--lf-muted)]">
+              Available Balance
+            </p>
+            <p
+              className={`mt-1 font-mono text-3xl font-bold tracking-tight tabular-nums ${
+                availableBalance >= 0
+                  ? 'text-[var(--lf-text)]'
+                  : 'text-red-600 dark:text-red-500'
+              }`}
+            >
+              {formatCurrency(availableBalance, settings.currency)}
+            </p>
+            <p className="mt-1 text-xs text-[var(--lf-muted)]">
+              Updates automatically whenever UPI alerts, expenses, or credits are logged.
+            </p>
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={openBalanceModal}
+          className="inline-flex shrink-0 items-center justify-center gap-2 self-start rounded-lg border border-[var(--lf-border)] bg-[var(--lf-bg)] px-4 py-2 text-xs font-semibold text-[var(--lf-text)] transition hover:border-red-600/50 hover:text-[var(--lf-accent)] sm:self-center motion-reduce:transition-none"
+        >
+          <PencilLine className="h-3.5 w-3.5" />
+          Edit / Top Up
+        </button>
+      </section>
 
       {/* Unified Hairline KPI Strip */}
       <section

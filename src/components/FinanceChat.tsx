@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Check, Loader2, MessageSquare, Settings2, X } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
+import { expenseApiService } from '../services/apiService';
 import {
-  askGrokFinance,
   resolveEndpointAndModel,
   resolveGrokApiKey,
 } from '../services/grokService';
@@ -19,10 +19,10 @@ interface FinanceChatProps {
 }
 
 const QUICK_PROMPTS = [
+  'Set balance to 12500',
   'Spent 340 on coffee UPI',
-  'Monthly summary',
+  'How much balance do I have?',
   'Check my budgets',
-  'Where can I cut spending?',
 ];
 
 function getTimeLabel(): string {
@@ -39,6 +39,7 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
     settings,
     addTransaction,
     updateBudget,
+    syncAfterAiAction,
     openSettingsModal,
   } = useFinance();
 
@@ -46,7 +47,7 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
     {
       id: 'welcome-1',
       role: 'assistant',
-      text: 'Log an expense in plain text (e.g. "paid 450 for uber via UPI") or ask about your balance, categories, and monthly caps.',
+      text: 'Ask me to log/edit/delete transactions, adjust your balance (e.g. "add 2000 to my balance"), set budgets, or check spending.',
       timestamp: getTimeLabel(),
     },
   ]);
@@ -95,27 +96,22 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
     setMessages(nextHistory);
     setInput('');
 
-    // Use local Ollama by default, or remote Groq/xAI when an API key is configured
+    // Delegate to backend AI agent (Ollama -> Groq -> deterministic) with Turso tool execution
     setIsLoading(true);
     try {
-      const result = await askGrokFinance({
-        apiKey,
-        model: activeModel,
-        history: messages,
-        userText: trimmed,
-        transactions,
-        budgets,
+      const result = await expenseApiService.askAssistant({
+        message: trimmed,
+        history: messages.slice(-8).map((m) => ({
+          role: m.role,
+          text: m.text,
+        })),
         currency: settings.currency,
+        model: activeModel,
+        apiKey: apiKey || undefined,
       });
 
-      if (result.transactionToAdd) {
-        addTransaction(result.transactionToAdd);
-      }
-      if (result.budgetToUpdate) {
-        updateBudget(
-          result.budgetToUpdate.category,
-          result.budgetToUpdate.limit
-        );
+      if (result.mutatingActionExecuted) {
+        await syncAfterAiAction(result.updatedBalance);
       }
 
       setMessages((prev) => [
@@ -124,7 +120,10 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
           id: crypto.randomUUID(),
           role: 'assistant',
           timestamp: getTimeLabel(),
-          ...result.reply,
+          text: result.reply,
+          loggedTransaction: result.loggedTransaction,
+          actionLogs: result.actions,
+          stats: result.stats,
         },
       ]);
       return;
@@ -251,6 +250,22 @@ export function FinanceChat({ isOpen, onClose, onOpen }: FinanceChatProps) {
                       }`}
                     >
                       <p>{msg.text}</p>
+
+                      {msg.actionLogs && msg.actionLogs.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {msg.actionLogs.map((act, idx) => (
+                            <span
+                              key={`${act.tool}-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-300"
+                            >
+                              {act.mutated && (
+                                <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                              )}
+                              {act.summary}
+                            </span>
+                          ))}
+                        </div>
+                      )}
 
                       {msg.loggedTransaction && (
                         <div className="mt-2.5 rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-zinc-700/80 dark:bg-zinc-950">

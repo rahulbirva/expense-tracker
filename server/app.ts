@@ -14,6 +14,10 @@ import {
   type LlmConfig,
 } from './llm.js';
 import { parseUpiNotification } from './upiNotificationParser.js';
+import {
+  runFinanceAssistant,
+  type SupportedCurrency,
+} from './aiAgent.js';
 
 export interface AppOptions {
   db: ExpenseDatabase;
@@ -317,14 +321,18 @@ export function createApp({
       upiRef: enriched.upiRef ?? null,
     });
 
+    const availableBalance = await db.getAvailableBalance(params.userId);
+
     broadcastExpenseEvent(params.userId, 'expense', {
       action: 'ingested',
       expense,
+      available_balance: availableBalance,
     });
 
     return {
       status: 'saved' as const,
       expense,
+      available_balance: availableBalance,
     };
   };
 
@@ -433,19 +441,68 @@ export function createApp({
     }
   );
 
+  // Protected per-user balance management endpoints
+  app.get(
+    '/api/balance',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const available_balance = await db.getAvailableBalance(req.user!.id);
+      res.json({ available_balance });
+    }
+  );
+
+  app.put(
+    '/api/balance',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const body = req.body ?? {};
+      const mode = body.mode;
+      const amount = Number(body.amount);
+      const note = typeof body.note === 'string' ? body.note : undefined;
+
+      if (mode !== 'set' && mode !== 'add' && mode !== 'subtract') {
+        res
+          .status(400)
+          .json({ error: 'Invalid mode. Expected "set", "add", or "subtract".' });
+        return;
+      }
+
+      if (!Number.isFinite(amount) || (mode !== 'set' && amount < 0)) {
+        res.status(400).json({ error: 'Valid numeric amount is required.' });
+        return;
+      }
+
+      const updated = await db.updateAvailableBalance(userId, {
+        mode,
+        amount,
+        note,
+      });
+
+      broadcastExpenseEvent(userId, 'expense', {
+        action: 'balance_updated',
+        available_balance: updated.available_balance,
+      });
+
+      res.json(updated);
+    }
+  );
+
   // Protected per-user frontend synchronization & summary endpoints
   app.get(
     '/api/expenses',
     requireAuth,
     async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.user!.id;
-      const [transactions, budgets] = await Promise.all([
+      const [transactions, budgets, available_balance] = await Promise.all([
         db.listExpenses(userId),
         db.getBudgets(userId),
+        db.getAvailableBalance(userId),
       ]);
       res.json({
         transactions,
         budgets,
+        available_balance,
       });
     }
   );
@@ -492,11 +549,13 @@ export function createApp({
           typeof body.createdAt === 'string' ? body.createdAt : undefined,
       });
 
+      const available_balance = await db.getAvailableBalance(userId);
       broadcastExpenseEvent(userId, 'expense', {
         action: 'created',
         expense: saved,
+        available_balance,
       });
-      res.status(201).json({ transaction: saved });
+      res.status(201).json({ transaction: saved, available_balance });
     }
   );
 
@@ -542,53 +601,67 @@ export function createApp({
         );
       }
 
-      broadcastExpenseEvent(userId, 'expense', { action: 'bulk_created' });
-      res.status(201).json({ transactions: saved });
-    }
-  );
-
-  app.put(
-    '/api/expenses/:id',
-    requireAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const userId = req.user!.id;
-      const body = req.body ?? {};
-      const updated = await db.updateExpense(
-        String(req.params.id),
-        {
-          type:
-            body.type === 'income'
-              ? 'income'
-              : body.type === 'expense'
-                ? 'expense'
-                : undefined,
-          amount: body.amount !== undefined ? Number(body.amount) : undefined,
-          note: typeof body.note === 'string' ? body.note : undefined,
-          merchant: typeof body.note === 'string' ? body.note : undefined,
-          description: typeof body.note === 'string' ? body.note : undefined,
-          category:
-            typeof body.category === 'string' ? body.category : undefined,
-          date: typeof body.date === 'string' ? body.date : undefined,
-          paymentMethod:
-            body.paymentMethod !== undefined
-              ? parsePaymentMethod(body.paymentMethod, 'UPI')
-              : undefined,
-        },
-        userId
-      );
-
-      if (!updated) {
-        res.status(404).json({ error: 'Transaction not found' });
-        return;
-      }
-
+      const available_balance = await db.getAvailableBalance(userId);
       broadcastExpenseEvent(userId, 'expense', {
-        action: 'updated',
-        expense: updated,
+        action: 'bulk_created',
+        available_balance,
       });
-      res.json({ transaction: updated });
+      res.status(201).json({ transactions: saved, available_balance });
     }
   );
+
+  const handleUpdateExpense = async (
+    req: AuthenticatedRequest,
+    res: Response
+  ) => {
+    const userId = req.user!.id;
+    const body = req.body ?? {};
+    const updatedMerchant =
+      typeof body.merchant === 'string'
+        ? body.merchant
+        : typeof body.note === 'string'
+          ? body.note
+          : undefined;
+
+    const updated = await db.updateExpense(
+      String(req.params.id),
+      {
+        type:
+          body.type === 'income'
+            ? 'income'
+            : body.type === 'expense'
+              ? 'expense'
+              : undefined,
+        amount: body.amount !== undefined ? Number(body.amount) : undefined,
+        note: typeof body.note === 'string' ? body.note : undefined,
+        merchant: updatedMerchant,
+        description: typeof body.note === 'string' ? body.note : undefined,
+        category: typeof body.category === 'string' ? body.category : undefined,
+        date: typeof body.date === 'string' ? body.date : undefined,
+        paymentMethod:
+          body.paymentMethod !== undefined
+            ? parsePaymentMethod(body.paymentMethod, 'UPI')
+            : undefined,
+      },
+      userId
+    );
+
+    if (!updated) {
+      res.status(404).json({ error: 'Transaction not found' });
+      return;
+    }
+
+    const available_balance = await db.getAvailableBalance(userId);
+    broadcastExpenseEvent(userId, 'expense', {
+      action: 'updated',
+      expense: updated,
+      available_balance,
+    });
+    res.json({ transaction: updated, available_balance });
+  };
+
+  app.put('/api/expenses/:id', requireAuth, handleUpdateExpense);
+  app.patch('/api/expenses/:id', requireAuth, handleUpdateExpense);
 
   app.delete(
     '/api/expenses/:id',
@@ -601,11 +674,13 @@ export function createApp({
         res.status(404).json({ error: 'Transaction not found' });
         return;
       }
+      const available_balance = await db.getAvailableBalance(userId);
       broadcastExpenseEvent(userId, 'expense', {
         action: 'deleted',
         id: expenseId,
+        available_balance,
       });
-      res.json({ deleted: true });
+      res.json({ deleted: true, available_balance });
     }
   );
 
@@ -615,8 +690,12 @@ export function createApp({
     async (req: AuthenticatedRequest, res: Response) => {
       const userId = req.user!.id;
       await db.clearExpenses(userId);
-      broadcastExpenseEvent(userId, 'expense', { action: 'cleared' });
-      res.json({ cleared: true });
+      const available_balance = await db.getAvailableBalance(userId);
+      broadcastExpenseEvent(userId, 'expense', {
+        action: 'cleared',
+        available_balance,
+      });
+      res.json({ cleared: true, available_balance });
     }
   );
 
@@ -649,6 +728,69 @@ export function createApp({
     const result = await forwardHybridChatCompletion(payload, resolvedLlmConfig);
     res.status(result.status).json(result.body);
   });
+
+  app.post(
+    '/api/ai/assistant',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const body =
+        req.body && typeof req.body === 'object'
+          ? (req.body as Record<string, unknown>)
+          : {};
+      const message =
+        typeof body.message === 'string' ? body.message.trim() : '';
+      if (!message) {
+        res.status(400).json({ error: 'Message is required' });
+        return;
+      }
+
+      const history = Array.isArray(body.history)
+        ? (body.history as Array<{
+            role: string;
+            text?: string;
+            content?: string;
+          }>)
+        : [];
+      const currency: SupportedCurrency =
+        body.currency === 'USD' || body.currency === 'EUR'
+          ? body.currency
+          : 'INR';
+
+      const reqApiKey =
+        typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
+      const reqModel = typeof body.model === 'string' ? body.model.trim() : '';
+      const perRequestConfig: LlmConfig = {
+        ...resolvedLlmConfig,
+        ...(reqApiKey.startsWith('gsk_')
+          ? {
+              groqApiKey: reqApiKey,
+              ...(reqModel ? { groqModel: reqModel } : {}),
+            }
+          : reqModel && !reqModel.startsWith('grok-') && !reqModel.startsWith('openai/')
+            ? { ollamaModel: reqModel }
+            : {}),
+      };
+
+      const result = await runFinanceAssistant({
+        db,
+        userId,
+        message,
+        history,
+        currency,
+        llmConfig: perRequestConfig,
+      });
+
+      if (result.mutatingActionExecuted) {
+        broadcastExpenseEvent(userId, 'expense', {
+          action: 'ai_mutated',
+          available_balance: result.updatedBalance,
+        });
+      }
+
+      res.json(result);
+    }
+  );
 
   app.post(
     '/api/expenses/insights',

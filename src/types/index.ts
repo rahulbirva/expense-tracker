@@ -42,12 +42,45 @@ export interface AppSettings {
   grokModel?: string;
 }
 
+export type BalanceUpdateMode = 'set' | 'add' | 'subtract';
+
 export interface AuthUser {
   id: string;
   email: string;
   name: string | null;
   webhookToken: string;
+  availableBalance?: number;
   createdAt: string;
+}
+
+export interface AssistantActionLog {
+  tool:
+    | 'set_balance'
+    | 'adjust_balance'
+    | 'add_transaction'
+    | 'update_transaction'
+    | 'delete_transaction'
+    | 'set_budget'
+    | 'query_summary';
+  summary: string;
+  mutated: boolean;
+}
+
+export interface AssistantStatRow {
+  label: string;
+  value: string;
+  tone?: 'positive' | 'negative' | 'neutral';
+}
+
+export interface AssistantChatResponse {
+  reply: string;
+  provider: 'ollama' | 'groq' | 'deterministic' | 'assistant';
+  model?: string;
+  mutatingActionExecuted: boolean;
+  updatedBalance: number;
+  actions: AssistantActionLog[];
+  loggedTransaction?: Transaction;
+  stats?: AssistantStatRow[];
 }
 
 export interface ToastNotification {

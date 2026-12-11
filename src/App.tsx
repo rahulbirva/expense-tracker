@@ -13,6 +13,7 @@ import {
   Target,
 } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
+import { BalanceModal } from './components/BalanceModal';
 import { ConnectPhoneModal } from './components/ConnectPhoneModal';
 import { Dashboard } from './components/Dashboard';
 import { FinanceChat } from './components/FinanceChat';
@@ -127,11 +128,10 @@ export function App() {
                     key={item.id}
                     type="button"
                     onClick={() => setActiveTab(item.id)}
-                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${
-                      isActive
-                        ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
-                        : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-900 dark:hover:text-white'
-                    }`}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition ${isActive
+                      ? 'bg-neutral-950 text-white dark:bg-white dark:text-neutral-950'
+                      : 'text-neutral-500 hover:bg-neutral-100 hover:text-neutral-950 dark:text-neutral-400 dark:hover:bg-neutral-900 dark:hover:text-white'
+                      }`}
                   >
                     {item.label}
                   </button>
@@ -230,11 +230,10 @@ export function App() {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex flex-col items-center gap-0.5 rounded-lg px-4 py-1.5 text-[11px] font-semibold transition ${
-                  isActive
-                    ? 'text-red-600 dark:text-red-500'
-                    : 'text-neutral-400 dark:text-neutral-500'
-                }`}
+                className={`flex flex-col items-center gap-0.5 rounded-lg px-4 py-1.5 text-[11px] font-semibold transition ${isActive
+                  ? 'text-red-600 dark:text-red-500'
+                  : 'text-neutral-400 dark:text-neutral-500'
+                  }`}
               >
                 <Icon className="h-4 w-4" />
                 {item.label}
@@ -246,6 +245,7 @@ export function App() {
 
       {/* Modals, Chat & Notifications */}
       <TransactionForm />
+      <BalanceModal />
       <SettingsModal />
       <ConnectPhoneModal />
       <FinanceChat

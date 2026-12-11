@@ -1,6 +1,7 @@
 import {
   ALL_CATEGORIES,
   EXPENSE_CATEGORIES,
+  type AssistantActionLog,
   type BudgetMap,
   type Category,
   type CurrencyCode,
@@ -16,6 +17,7 @@ export interface ChatMessage {
   text: string;
   timestamp: string;
   loggedTransaction?: TransactionInput;
+  actionLogs?: AssistantActionLog[];
   stats?: { label: string; value: string; tone?: 'positive' | 'negative' | 'neutral' }[];
 }
 

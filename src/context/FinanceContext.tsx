@@ -22,6 +22,7 @@ import {
 import type {
   AppSettings,
   AuthUser,
+  BalanceUpdateMode,
   BudgetMap,
   Category,
   CurrencyCode,
@@ -47,6 +48,7 @@ interface FinanceContextValue {
   authLoading: boolean;
   transactions: Transaction[];
   budgets: BudgetMap;
+  availableBalance: number;
   settings: AppSettings;
   kpi: KpiSummary;
   toast: ToastNotification | null;
@@ -54,6 +56,7 @@ interface FinanceContextValue {
   editingTransaction: Transaction | null;
   isSettingsOpen: boolean;
   isConnectPhoneOpen: boolean;
+  isBalanceModalOpen: boolean;
   isSyncing: boolean;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, name?: string) => Promise<void>;
@@ -61,6 +64,12 @@ interface FinanceContextValue {
   regenerateWebhookToken: () => Promise<string | null>;
   testIngestSms: () => Promise<Transaction | null>;
   refreshTransactions: () => Promise<void>;
+  syncAfterAiAction: (updatedBalance?: number) => Promise<void>;
+  updateAvailableBalance: (
+    mode: BalanceUpdateMode,
+    amount: number,
+    note?: string
+  ) => Promise<number>;
   addTransaction: (input: TransactionInput) => void;
   addTransactionsBulk: (inputs: TransactionInput[]) => void;
   updateTransaction: (id: string, input: TransactionInput) => void;
@@ -78,6 +87,8 @@ interface FinanceContextValue {
   closeSettingsModal: () => void;
   openConnectPhoneModal: () => void;
   closeConnectPhoneModal: () => void;
+  openBalanceModal: () => void;
+  closeBalanceModal: () => void;
   dismissToast: () => void;
 }
 
@@ -112,6 +123,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
+  const [availableBalance, setAvailableBalance] = useState<number>(0);
   const [isSyncing, setIsSyncing] = useState(false);
 
   const [budgets, setBudgets] = useState<BudgetMap>(() => {
@@ -128,6 +140,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const [editingTransaction, setEditingTransaction] = useState<Transaction | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isConnectPhoneOpen, setIsConnectPhoneOpen] = useState(false);
+  const [isBalanceModalOpen, setIsBalanceModalOpen] = useState(false);
 
   const toastTimerRef = useRef<number | null>(null);
   const transactionsRef = useRef<Transaction[]>(transactions);
@@ -166,6 +179,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           const res = await authApiService.me();
           if (active) {
             setUser(res.user);
+            if (typeof res.user.availableBalance === 'number') {
+              setAvailableBalance(res.user.availableBalance);
+            }
             void syncNativeNotificationConfig(res.user.webhookToken);
           }
         } catch {
@@ -180,6 +196,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         const res = await authApiService.me();
         if (active) {
           setUser(res.user);
+          if (typeof res.user.availableBalance === 'number') {
+            setAvailableBalance(res.user.availableBalance);
+          }
           void syncNativeNotificationConfig(res.user.webhookToken);
         }
       } catch {
@@ -203,6 +222,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       initialSyncDoneRef.current = false;
       knownIdsRef.current.clear();
       setUser(res.user);
+      setAvailableBalance(res.user.availableBalance ?? 0);
       void syncNativeNotificationConfig(res.user.webhookToken);
       showToast({
         message: `Welcome back, ${res.user.name || res.user.email}`,
@@ -219,6 +239,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       initialSyncDoneRef.current = false;
       knownIdsRef.current.clear();
       setUser(res.user);
+      setAvailableBalance(res.user.availableBalance ?? 0);
       void syncNativeNotificationConfig(res.user.webhookToken);
       showToast({
         message: `Account created for ${res.user.email}`,
@@ -241,9 +262,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     knownIdsRef.current.clear();
     setUser(null);
     setTransactions([]);
+    setAvailableBalance(0);
     setBudgets(DEFAULT_BUDGETS);
     setIsSettingsOpen(false);
     setIsConnectPhoneOpen(false);
+    setIsBalanceModalOpen(false);
     setIsTransactionModalOpen(false);
   }, []);
 
@@ -261,11 +284,19 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const testIngestSms = useCallback(async (): Promise<Transaction | null> => {
     const res = await expenseApiService.testIngestSms();
     const expense = res.expense ?? null;
+    if (typeof res.available_balance === 'number') {
+      setAvailableBalance(res.available_balance);
+    }
     if (expense && !knownIdsRef.current.has(expense.id)) {
       knownIdsRef.current.add(expense.id);
       setTransactions((prev) =>
         prev.some((t) => t.id === expense.id) ? prev : [expense, ...prev]
       );
+      if (typeof res.available_balance !== 'number') {
+        setAvailableBalance((b) =>
+          Number((b + (expense.type === 'income' ? expense.amount : -expense.amount)).toFixed(2))
+        );
+      }
       const label = expense.merchant || expense.note || expense.category;
       showToast({
         message: `${expense.source || 'SMS'} logged: ${formatCurrency(expense.amount, settingsRef.current.currency)} • ${label}`,
@@ -317,7 +348,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           setTransactions(remote.transactions);
         }
 
-        if (isInitial) {
+        if (typeof remote.available_balance === 'number') {
+          setAvailableBalance(remote.available_balance);
+        }
+
+        if (isInitial || force) {
           setBudgets(
             Object.keys(remote.budgets).length > 0
               ? { ...DEFAULT_BUDGETS, ...remote.budgets }
@@ -364,6 +399,40 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     await syncFromServer(false, true);
   }, [syncFromServer]);
 
+  const syncAfterAiAction = useCallback(
+    async (updatedBalance?: number) => {
+      if (typeof updatedBalance === 'number') {
+        setAvailableBalance(updatedBalance);
+      }
+      await syncFromServer(false, false, true);
+    },
+    [syncFromServer]
+  );
+
+  const updateAvailableBalance = useCallback(
+    async (
+      mode: BalanceUpdateMode,
+      amount: number,
+      note?: string
+    ): Promise<number> => {
+      lastLocalMutationRef.current = Date.now();
+      const res = await expenseApiService.updateBalance({ mode, amount, note });
+      setAvailableBalance(res.available_balance);
+      const verb =
+        mode === 'set'
+          ? `Available balance set to ${formatCurrency(res.available_balance, settingsRef.current.currency)}`
+          : mode === 'add'
+            ? `Added ${formatCurrency(amount, settingsRef.current.currency)} to balance`
+            : `Subtracted ${formatCurrency(amount, settingsRef.current.currency)} from balance`;
+      showToast({
+        message: verb,
+        variant: 'success',
+      });
+      return res.available_balance;
+    },
+    [showToast]
+  );
+
   // Initial load + SSE real-time stream + 3.5s fallback polling + focus/visibility sync
   useEffect(() => {
     if (!user) return;
@@ -384,7 +453,11 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           const payload = JSON.parse((event as MessageEvent).data) as {
             action?: string;
             expense?: Transaction;
+            available_balance?: number;
           };
+          if (typeof payload.available_balance === 'number') {
+            setAvailableBalance(payload.available_balance);
+          }
           if (
             payload.action === 'ingested' &&
             payload.expense &&
@@ -401,6 +474,9 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
               message: `${incoming.source || 'SMS'} logged: ${formatCurrency(incoming.amount, settingsRef.current.currency)} • ${label}`,
               variant: 'success',
             });
+            return;
+          }
+          if (payload.action === 'balance_updated') {
             return;
           }
         } catch {
@@ -456,6 +532,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         if (isTransactionModalOpen) {
           setIsTransactionModalOpen(false);
           setEditingTransaction(null);
+        } else if (isBalanceModalOpen) {
+          setIsBalanceModalOpen(false);
         } else if (isSettingsOpen) {
           setIsSettingsOpen(false);
         }
@@ -499,7 +577,16 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       };
       knownIdsRef.current.add(newTx.id);
       setTransactions((prev) => [newTx, ...prev]);
-      void expenseApiService.createTransaction(newTx).catch(() => {});
+      const delta = input.type === 'income' ? input.amount : -input.amount;
+      setAvailableBalance((b) => Number((b + delta).toFixed(2)));
+      void expenseApiService
+        .createTransaction(newTx)
+        .then((res) => {
+          if (typeof res.available_balance === 'number') {
+            setAvailableBalance(res.available_balance);
+          }
+        })
+        .catch(() => {});
       showToast({
         message: `${input.type === 'income' ? 'Income' : 'Expense'} added successfully`,
         variant: 'success',
@@ -522,7 +609,19 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         knownIdsRef.current.add(tx.id);
       }
       setTransactions((prev) => [...created, ...prev]);
-      void expenseApiService.createTransactionsBulk(created).catch(() => {});
+      const bulkDelta = created.reduce(
+        (sum, tx) => sum + (tx.type === 'income' ? tx.amount : -tx.amount),
+        0
+      );
+      setAvailableBalance((b) => Number((b + bulkDelta).toFixed(2)));
+      void expenseApiService
+        .createTransactionsBulk(created)
+        .then((res) => {
+          if (typeof res.available_balance === 'number') {
+            setAvailableBalance(res.available_balance);
+          }
+        })
+        .catch(() => {});
       showToast({
         message: `Imported ${created.length} UPI/bank ${created.length === 1 ? 'transaction' : 'transactions'}`,
         variant: 'success',
@@ -534,10 +633,26 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const updateTransaction = useCallback(
     (id: string, input: TransactionInput) => {
       lastLocalMutationRef.current = Date.now();
+      const existing = transactionsRef.current.find((tx) => tx.id === id);
+      if (existing) {
+        const oldSigned =
+          existing.type === 'income' ? existing.amount : -existing.amount;
+        const newSigned =
+          input.type === 'income' ? input.amount : -input.amount;
+        const delta = newSigned - oldSigned;
+        setAvailableBalance((b) => Number((b + delta).toFixed(2)));
+      }
       setTransactions((prev) =>
         prev.map((tx) => (tx.id === id ? { ...tx, ...input } : tx))
       );
-      void expenseApiService.updateTransaction(id, input).catch(() => {});
+      void expenseApiService
+        .updateTransaction(id, input)
+        .then((res) => {
+          if (typeof res.available_balance === 'number') {
+            setAvailableBalance(res.available_balance);
+          }
+        })
+        .catch(() => {});
       showToast({
         message: 'Transaction updated',
         variant: 'success',
@@ -554,7 +669,16 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       lastLocalMutationRef.current = Date.now();
       knownIdsRef.current.delete(id);
       setTransactions((prev) => prev.filter((tx) => tx.id !== id));
-      void expenseApiService.deleteTransaction(id).catch(() => {});
+      const reverseDelta = target.type === 'income' ? -target.amount : target.amount;
+      setAvailableBalance((b) => Number((b + reverseDelta).toFixed(2)));
+      void expenseApiService
+        .deleteTransaction(id)
+        .then((res) => {
+          if (typeof res.available_balance === 'number') {
+            setAvailableBalance(res.available_balance);
+          }
+        })
+        .catch(() => {});
 
       showToast({
         message: `Deleted "${target.note || target.category}"`,
@@ -567,7 +691,15 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             if (prev.some((tx) => tx.id === target.id)) return prev;
             return [target, ...prev];
           });
-          void expenseApiService.createTransaction(target).catch(() => {});
+          setAvailableBalance((b) => Number((b - reverseDelta).toFixed(2)));
+          void expenseApiService
+            .createTransaction(target)
+            .then((res) => {
+              if (typeof res.available_balance === 'number') {
+                setAvailableBalance(res.available_balance);
+              }
+            })
+            .catch(() => {});
           dismissToast();
         },
       });
@@ -663,6 +795,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const closeSettingsModal = useCallback(() => setIsSettingsOpen(false), []);
   const openConnectPhoneModal = useCallback(() => setIsConnectPhoneOpen(true), []);
   const closeConnectPhoneModal = useCallback(() => setIsConnectPhoneOpen(false), []);
+  const openBalanceModal = useCallback(() => setIsBalanceModalOpen(true), []);
+  const closeBalanceModal = useCallback(() => setIsBalanceModalOpen(false), []);
 
   const kpi = useMemo<KpiSummary>(() => {
     const now = new Date();
@@ -723,6 +857,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       authLoading,
       transactions,
       budgets,
+      availableBalance,
       settings,
       kpi,
       toast,
@@ -730,6 +865,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       editingTransaction,
       isSettingsOpen,
       isConnectPhoneOpen,
+      isBalanceModalOpen,
       isSyncing,
       login,
       register,
@@ -737,6 +873,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       regenerateWebhookToken,
       testIngestSms,
       refreshTransactions,
+      syncAfterAiAction,
+      updateAvailableBalance,
       addTransaction,
       addTransactionsBulk,
       updateTransaction,
@@ -754,6 +892,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       closeSettingsModal,
       openConnectPhoneModal,
       closeConnectPhoneModal,
+      openBalanceModal,
+      closeBalanceModal,
       dismissToast,
     }),
     [
@@ -761,6 +901,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       authLoading,
       transactions,
       budgets,
+      availableBalance,
       settings,
       kpi,
       toast,
@@ -768,6 +909,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       editingTransaction,
       isSettingsOpen,
       isConnectPhoneOpen,
+      isBalanceModalOpen,
       isSyncing,
       login,
       register,
@@ -775,6 +917,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       regenerateWebhookToken,
       testIngestSms,
       refreshTransactions,
+      syncAfterAiAction,
+      updateAvailableBalance,
       addTransaction,
       addTransactionsBulk,
       updateTransaction,
@@ -792,6 +936,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       closeSettingsModal,
       openConnectPhoneModal,
       closeConnectPhoneModal,
+      openBalanceModal,
+      closeBalanceModal,
       dismissToast,
     ]
   );
