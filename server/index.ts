@@ -14,8 +14,8 @@ const GROQ_API_KEY = process.env.GROQ_API_KEY?.trim() || '';
 const GROQ_MODEL = process.env.GROQ_MODEL?.trim() || 'llama-3.1-8b-instant';
 
 if (!INGEST_API_KEY) {
-  console.warn(
-    '[server] Warning: INGEST_API_KEY is not set. POST /api/expenses/ingest will reject all requests with 401.'
+  console.info(
+    '[server] INGEST_API_KEY is not set; POST /api/expenses/ingest will resolve users via per-user webhook_token.'
   );
 }
 

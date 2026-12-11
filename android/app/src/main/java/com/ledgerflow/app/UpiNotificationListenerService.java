@@ -7,6 +7,9 @@ import android.os.Bundle;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -21,7 +24,7 @@ import org.json.JSONObject;
 
 public class UpiNotificationListenerService extends NotificationListenerService {
 
-    private static final String TAG = "LedgerFlowListener";
+    private static final String TAG = "UpiNotification";
     private static final long DEDUP_WINDOW_MS = 10_000L;
     private static final int CONNECT_TIMEOUT_MS = 60_000;
     private static final int READ_TIMEOUT_MS = 60_000;
@@ -46,13 +49,32 @@ public class UpiNotificationListenerService extends NotificationListenerService 
         "upi ref",
         "upi",
         "a/c",
-        "vpa"
+        "vpa",
+        "₹",
+        "inr",
+        "rs.",
+        "rs ",
+        "paid to",
+        "received from",
+        "transaction"
     };
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
     private final Object dedupLock = new Object();
     private String lastSignature = "";
     private long lastTimestampMs = 0L;
+
+    @Override
+    public void onListenerConnected() {
+        super.onListenerConnected();
+        Log.i(TAG, "NotificationListenerService connected");
+    }
+
+    @Override
+    public void onListenerDisconnected() {
+        super.onListenerDisconnected();
+        Log.w(TAG, "NotificationListenerService disconnected");
+    }
 
     @Override
     public void onDestroy() {
@@ -87,19 +109,26 @@ public class UpiNotificationListenerService extends NotificationListenerService 
             : (textCs != null ? textCs.toString().trim() : "");
 
         if (title.isEmpty() && body.isEmpty()) {
+            Log.d(TAG, "Notification arrived with empty text from package=" + source + "; ignoring");
             return;
         }
 
+        Log.d(TAG, "Notification arrived: package=" + source + ", titleLength=" + title.length() + ", bodyLength=" + body.length());
+
         boolean isKnownPackage = ALLOWED_PACKAGES.contains(source);
         String combinedLower = (title + " " + body).toLowerCase(Locale.ROOT);
-        if (!isKnownPackage && !containsFinancialKeyword(combinedLower)) {
+        boolean matchedKeyword = containsFinancialKeyword(combinedLower);
+        if (!isKnownPackage && !matchedKeyword) {
+            Log.d(TAG, "Notification failed filter (skipped): package=" + source + ", title=\"" + title + "\"");
             return;
         }
+        Log.d(TAG, "Notification passed filter: package=" + source + ", knownPackage=" + isKnownPackage + ", matchedKeyword=" + matchedKeyword);
 
         String signature = title + "|" + body;
         long now = System.currentTimeMillis();
         synchronized (dedupLock) {
             if (signature.equals(lastSignature) && (now - lastTimestampMs) < DEDUP_WINDOW_MS) {
+                Log.d(TAG, "Notification skipped (duplicate within " + DEDUP_WINDOW_MS + "ms): package=" + source);
                 return;
             }
             lastSignature = signature;
@@ -113,7 +142,12 @@ public class UpiNotificationListenerService extends NotificationListenerService 
         String apiUrl = prefs.getString(NotificationBridgePlugin.KEY_API_URL, null);
         String webhookToken = prefs.getString(NotificationBridgePlugin.KEY_WEBHOOK_TOKEN, null);
 
-        if (apiUrl == null || apiUrl.trim().isEmpty() || webhookToken == null || webhookToken.trim().isEmpty()) {
+        if (webhookToken == null || webhookToken.trim().isEmpty()) {
+            Log.w(TAG, "Missing webhookToken in SharedPreferences (" + NotificationBridgePlugin.PREFS_NAME + "); cannot ingest notification from package=" + source);
+            return;
+        }
+        if (apiUrl == null || apiUrl.trim().isEmpty()) {
+            Log.w(TAG, "Missing apiUrl in SharedPreferences (" + NotificationBridgePlugin.PREFS_NAME + "); cannot ingest notification from package=" + source);
             return;
         }
 
@@ -164,8 +198,15 @@ public class UpiNotificationListenerService extends NotificationListenerService 
             }
 
             int responseCode = conn.getResponseCode();
-            if (responseCode < 200 || responseCode >= 300) {
-                Log.w(TAG, "Ingest webhook returned HTTP " + responseCode);
+            String responseBody = readStream(
+                responseCode >= 200 && responseCode < 300
+                    ? conn.getInputStream()
+                    : conn.getErrorStream()
+            );
+            if (responseCode >= 200 && responseCode < 300) {
+                Log.i(TAG, "Ingest HTTP POST completed: HTTP " + responseCode + ", source=" + source + ", response=" + responseBody);
+            } else {
+                Log.w(TAG, "Ingest HTTP POST failed: HTTP " + responseCode + ", source=" + source + ", response=" + responseBody);
             }
         } catch (Exception ex) {
             Log.e(TAG, "Failed to forward notification to LedgerFlow", ex);
@@ -173,6 +214,22 @@ public class UpiNotificationListenerService extends NotificationListenerService 
             if (conn != null) {
                 conn.disconnect();
             }
+        }
+    }
+
+    private static String readStream(InputStream stream) {
+        if (stream == null) {
+            return "";
+        }
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            return sb.toString();
+        } catch (Exception ignored) {
+            return "";
         }
     }
 }

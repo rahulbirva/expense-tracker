@@ -430,6 +430,70 @@ describe('POST /api/expenses/ingest', () => {
       }
     }
   });
+
+  it('resolves user webhook_token on POST /api/expenses/ingest even when INGEST_API_KEY is unset', async () => {
+    const isolatedDb = new ExpenseDatabase(':memory:');
+    await isolatedDb.init();
+    const isolatedApp = createApp({ db: isolatedDb });
+    const isolatedServer = http.createServer(isolatedApp);
+    await new Promise<void>((resolve) => {
+      isolatedServer.listen(0, '127.0.0.1', () => resolve());
+    });
+
+    try {
+      const address = isolatedServer.address();
+      assert(address && typeof address === 'object');
+      const isolatedBaseUrl = `http://127.0.0.1:${address.port}`;
+
+      const regRes = await fetch(`${isolatedBaseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'android-user@example.com',
+          password: 'Password123!',
+          name: 'Android User',
+        }),
+      });
+      assert.equal(regRes.status, 201);
+      const regJson = (await regRes.json()) as {
+        user: { id: string; webhookToken: string };
+      };
+      assert.ok(regJson.user.webhookToken.startsWith('lf_live_'));
+
+      const okRes = await postIngest<{
+        status: string;
+        expense: { userId: string; amount: number; merchant: string };
+      }>(
+        isolatedBaseUrl,
+        {
+          title: 'PhonePe',
+          body: 'Paid ₹85 to Chai Corner',
+          source: 'com.phonepe.app',
+        },
+        regJson.user.webhookToken
+      );
+      assert.equal(okRes.status, 200);
+      assert.equal(okRes.body.status, 'saved');
+      assert.equal(okRes.body.expense.userId, regJson.user.id);
+      assert.equal(okRes.body.expense.amount, 85);
+
+      const badRes = await postIngest(
+        isolatedBaseUrl,
+        {
+          title: 'PhonePe',
+          body: 'Paid ₹85 to Chai Corner',
+          source: 'com.phonepe.app',
+        },
+        'lf_live_invalid_token'
+      );
+      assert.equal(badRes.status, 401);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        isolatedServer.close((err) => (err ? reject(err) : resolve()));
+      });
+      isolatedDb.close();
+    }
+  });
 });
 
 describe('Multi-user SaaS auth & isolation', () => {

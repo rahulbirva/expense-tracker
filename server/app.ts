@@ -17,7 +17,7 @@ import { parseUpiNotification } from './upiNotificationParser.js';
 
 export interface AppOptions {
   db: ExpenseDatabase;
-  ingestApiKey: string;
+  ingestApiKey?: string;
   ollamaBaseUrl?: string;
   llmConfig?: LlmConfig;
   jwtSecret?: string;
@@ -98,7 +98,7 @@ function parsePaymentMethod(
 
 export function createApp({
   db,
-  ingestApiKey,
+  ingestApiKey = '',
   ollamaBaseUrl,
   llmConfig,
   jwtSecret,
@@ -333,23 +333,6 @@ export function createApp({
    * Resolves the target user via `users.webhook_token` (or default admin INGEST_API_KEY fallback).
    */
   app.post('/api/expenses/ingest', async (req: Request, res: Response) => {
-    const providedKey = req.header('x-api-key')?.trim();
-    if (!providedKey) {
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
-
-    let targetUser: UserRecord | null =
-      await db.getUserByWebhookToken(providedKey);
-    if (!targetUser && ingestApiKey && isValidApiKey(providedKey, ingestApiKey)) {
-      targetUser = await db.ensureDefaultAdminUser(ingestApiKey);
-    }
-
-    if (!targetUser) {
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
-
     const payload =
       req.body && typeof req.body === 'object' ? req.body : {};
     const title = typeof payload.title === 'string' ? payload.title : '';
@@ -359,14 +342,69 @@ export function createApp({
         ? payload.source.trim()
         : 'PhonePe';
 
-    console.log('[ingest payload]', JSON.stringify(req.body));
-    const result = await processNotificationIngest({
-      userId: targetUser.id,
-      title,
-      body,
-      source,
-    });
-    res.status(200).json(result);
+    const providedKey = req.header('x-api-key')?.trim();
+    if (!providedKey) {
+      console.warn(
+        `[ingest] Rejected request: missing x-api-key header (source=${source})`
+      );
+      res.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+
+    try {
+      let targetUser: UserRecord | null =
+        await db.getUserByWebhookToken(providedKey);
+      let authMethod: 'webhook_token' | 'ingest_api_key' | null = targetUser
+        ? 'webhook_token'
+        : null;
+
+      if (
+        !targetUser &&
+        ingestApiKey &&
+        isValidApiKey(providedKey, ingestApiKey)
+      ) {
+        targetUser = await db.ensureDefaultAdminUser(ingestApiKey);
+        authMethod = 'ingest_api_key';
+      }
+
+      if (!targetUser) {
+        console.warn(
+          `[ingest] Rejected request: no matching user webhook_token or INGEST_API_KEY (source=${source}, tokenPrefix=${providedKey.slice(0, 8)}...)`
+        );
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+
+      console.log(
+        `[ingest] Authenticated request: userId=${targetUser.id}, auth=${authMethod}, source=${source}`
+      );
+      console.log('[ingest payload]', JSON.stringify(req.body));
+
+      const result = await processNotificationIngest({
+        userId: targetUser.id,
+        title,
+        body,
+        source,
+      });
+
+      const statusDetail =
+        result.status === 'saved'
+          ? `status=saved, expenseId=${result.expense.id}, amount=${result.expense.amount}, merchant="${result.expense.merchant}", category="${result.expense.category}"`
+          : result.status === 'ignored'
+            ? `status=ignored, reason="${result.reason}"`
+            : 'status=duplicate';
+      console.log(
+        `[ingest] Completed: userId=${targetUser.id}, source=${source}, ${statusDetail}`
+      );
+
+      res.status(200).json(result);
+    } catch (error) {
+      console.error(
+        `[ingest] Unexpected error processing webhook (source=${source}):`,
+        error
+      );
+      res.status(500).json({ error: 'Failed to process ingest webhook' });
+    }
   });
 
   /**
