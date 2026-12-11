@@ -389,6 +389,47 @@ describe('POST /api/expenses/ingest', () => {
     assert.equal(res.status, 200);
     assert.deepEqual(await res.json(), { status: 'ok' });
   });
+
+  it('allows Capacitor WebView origins and configured CORS_ORIGIN on preflight and API calls', async () => {
+    const previousCorsOrigin = process.env.CORS_ORIGIN;
+    process.env.CORS_ORIGIN = 'https://ledger-flow.vercel.app';
+    try {
+      for (const origin of [
+        'https://localhost',
+        'http://localhost',
+        'capacitor://localhost',
+        'https://ledger-flow.vercel.app',
+      ]) {
+        const preflight = await fetch(`${baseUrl}/api/auth/login`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: origin,
+            'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'Content-Type, Authorization, x-api-key',
+          },
+        });
+        assert.equal(preflight.status, 204);
+        assert.equal(preflight.headers.get('access-control-allow-origin'), origin);
+        assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+        const allowHeaders = preflight.headers.get('access-control-allow-headers') || '';
+        assert.ok(allowHeaders.includes('Content-Type'));
+        assert.ok(allowHeaders.includes('Authorization'));
+        assert.ok(allowHeaders.includes('x-api-key'));
+
+        const healthRes = await fetch(`${baseUrl}/health`, {
+          headers: { Origin: origin },
+        });
+        assert.equal(healthRes.status, 200);
+        assert.equal(healthRes.headers.get('access-control-allow-origin'), origin);
+      }
+    } finally {
+      if (previousCorsOrigin === undefined) {
+        delete process.env.CORS_ORIGIN;
+      } else {
+        process.env.CORS_ORIGIN = previousCorsOrigin;
+      }
+    }
+  });
 });
 
 describe('Multi-user SaaS auth & isolation', () => {

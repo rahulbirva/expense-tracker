@@ -1,14 +1,41 @@
+import { Capacitor } from '@capacitor/core';
 import type { AuthUser, BudgetMap, Category, Transaction } from '../types';
 import { localStorageRepository } from './storageService';
 
-export const API_BASE_URL = (
-  import.meta.env.VITE_API_URL || 'http://localhost:3001'
-).replace(/\/+$/, '');
+const RAW_VITE_API_URL = (import.meta.env.VITE_API_URL || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+function isLocalhostUrl(url: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url);
+}
+
+export function getApiBaseUrl(): string {
+  let isNative = false;
+  try {
+    isNative = Capacitor.isNativePlatform();
+  } catch {
+    isNative = false;
+  }
+
+  if (isNative) {
+    if (!RAW_VITE_API_URL || isLocalhostUrl(RAW_VITE_API_URL)) {
+      throw new Error(
+        'Native Android build is missing a production VITE_API_URL. Set VITE_API_URL=https://your-render-url.onrender.com in .env and run npm run cap:sync.'
+      );
+    }
+    return RAW_VITE_API_URL;
+  }
+
+  return RAW_VITE_API_URL || 'http://localhost:3001';
+}
+
+export const API_BASE_URL = RAW_VITE_API_URL || 'http://localhost:3001';
 
 export function buildApiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-  return `${API_BASE_URL}${normalizedPath}`;
+  return `${getApiBaseUrl()}${normalizedPath}`;
 }
 
 export class ApiHttpError extends Error {

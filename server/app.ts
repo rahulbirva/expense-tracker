@@ -127,24 +127,36 @@ export function createApp({
     }
   };
 
-  // CORS support for hosted/cross-origin frontends (VITE_API_URL) with cookie/token auth
+  // CORS support for hosted frontends (CORS_ORIGIN) and Capacitor Android WebView origins
+  const capacitorOrigins = new Set([
+    'https://localhost',
+    'http://localhost',
+    'capacitor://localhost',
+  ]);
   app.use((req: Request, res: Response, next) => {
-    const reqOrigin = req.header('origin');
+    const reqOrigin = req.header('origin')?.trim();
     const configuredOrigins = (process.env.CORS_ORIGIN || '*')
       .split(',')
-      .map((s) => s.trim())
+      .map((s) => s.trim().replace(/\/+$/, ''))
       .filter(Boolean);
 
-    if (configuredOrigins.includes('*')) {
+    const isCapacitorOrigin = Boolean(
+      reqOrigin && capacitorOrigins.has(reqOrigin)
+    );
+    const isConfiguredOrigin = Boolean(
+      reqOrigin && configuredOrigins.includes(reqOrigin)
+    );
+
+    if (isCapacitorOrigin || isConfiguredOrigin) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin!);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    } else if (configuredOrigins.includes('*')) {
       res.setHeader('Access-Control-Allow-Origin', reqOrigin || '*');
       if (reqOrigin) {
         res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Vary', 'Origin');
       }
-    } else if (reqOrigin && configuredOrigins.includes(reqOrigin)) {
-      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
-      res.setHeader('Vary', 'Origin');
     } else if (configuredOrigins[0]) {
       res.setHeader('Access-Control-Allow-Origin', configuredOrigins[0]);
       res.setHeader('Access-Control-Allow-Credentials', 'true');

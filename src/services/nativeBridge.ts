@@ -25,12 +25,13 @@ export async function syncNativeNotificationConfig(
 ): Promise<void> {
   if (!isNativeApp() || !webhookToken.trim()) return;
   try {
+    const apiUrl = buildApiUrl('/api/expenses/ingest');
     await NotificationBridge.saveConfig({
-      apiUrl: buildApiUrl('/api/expenses/ingest'),
+      apiUrl,
       webhookToken: webhookToken.trim(),
     });
-  } catch {
-    // Do not block auth flow if native bridge call fails
+  } catch (err) {
+    console.error('[nativeBridge] Failed to save native config:', err);
   }
 }
 
