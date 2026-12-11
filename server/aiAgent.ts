@@ -8,8 +8,10 @@ import {
 const ALL_CATEGORIES = [
   'Food',
   'Transport',
+  'Groceries',
   'Bills',
   'Shopping',
+  'Transfer',
   'Health',
   'Investments',
   'UPI',
@@ -240,7 +242,13 @@ function normalizeCategory(raw: unknown, fallback = 'Other'): string {
   const cleaned = raw.trim().toLowerCase();
   const exact = ALL_CATEGORIES.find((c) => c.toLowerCase() === cleaned);
   if (exact) return exact;
-  if (cleaned.includes('food') || cleaned.includes('dining') || cleaned.includes('grocer')) {
+  if (cleaned.includes('grocer') || cleaned.includes('kirana')) {
+    return 'Groceries';
+  }
+  if (cleaned.includes('transfer') || cleaned.includes('friend') || cleaned.includes('family')) {
+    return 'Transfer';
+  }
+  if (cleaned.includes('food') || cleaned.includes('dining')) {
     return 'Food';
   }
   if (cleaned.includes('travel') || cleaned.includes('cab') || cleaned.includes('fuel')) {

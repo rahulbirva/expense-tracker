@@ -1430,3 +1430,143 @@ describe('Available balance management & AI tool-calling assistant', () => {
     }
   });
 });
+
+describe('Quick-Tag pending review & merchant_rules learning', () => {
+  it('flags personal/VPA payments as needs_review=1, learns rules via /resolve-tag, and auto-applies on repeat payments', async () => {
+    const db = new ExpenseDatabase(':memory:');
+    await db.init();
+    const app = createApp({ db });
+    const server = http.createServer(app);
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address();
+    assert(addr && typeof addr === 'object');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'quicktag@example.com',
+          password: 'Password123!',
+          name: 'QuickTag Tester',
+        }),
+      });
+      const regJson = (await regRes.json()) as {
+        token: string;
+        user: { id: string; webhookToken: string };
+      };
+      const authHeaders = {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${regJson.token}`,
+      };
+
+      // 1. Known brand -> needs_review = 0
+      const brandIngest = await postIngest<{
+        status: string;
+        expense: { id: string; category: string; needs_review: number };
+      }>(
+        baseUrl,
+        { title: 'PhonePe', body: 'Paid ₹240 to Swiggy' },
+        regJson.user.webhookToken
+      );
+      assert.equal(brandIngest.status, 200);
+      assert.equal(brandIngest.body.expense.category, 'Food');
+      assert.equal(brandIngest.body.expense.needs_review, 0);
+
+      // 2. Generic VPA / personal name -> needs_review = 1
+      const vpaIngest = await postIngest<{
+        status: string;
+        expense: { id: string; merchant: string; needs_review: number };
+      }>(
+        baseUrl,
+        { title: 'PhonePe', body: 'Paid ₹40 to ramesh@okaxis' },
+        regJson.user.webhookToken
+      );
+      assert.equal(vpaIngest.status, 200);
+      assert.equal(vpaIngest.body.expense.merchant, 'ramesh@okaxis');
+      assert.equal(vpaIngest.body.expense.needs_review, 1);
+
+      // 3. Resolve with free text ("auto to college") + rememberMerchant=true -> Transport + saved rule
+      const resolveRes = await fetch(
+        `${baseUrl}/api/expenses/${vpaIngest.body.expense.id}/resolve-tag`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({
+            note: 'auto to college',
+            rememberMerchant: true,
+          }),
+        }
+      );
+      assert.equal(resolveRes.status, 200);
+      const resolveJson = (await resolveRes.json()) as {
+        transaction: {
+          category: string;
+          note: string;
+          merchant: string;
+          needs_review: number;
+        };
+        ruleSaved: boolean;
+      };
+      assert.equal(resolveJson.ruleSaved, true);
+      assert.equal(resolveJson.transaction.category, 'Transport');
+      assert.equal(resolveJson.transaction.note, 'auto to college');
+      assert.equal(resolveJson.transaction.merchant, 'auto to college');
+      assert.equal(resolveJson.transaction.needs_review, 0);
+
+      // 4. Subsequent payment to ramesh@okaxis automatically applies learned rule with needs_review=0
+      const repeatIngest = await postIngest<{
+        status: string;
+        expense: {
+          merchant: string;
+          note: string;
+          category: string;
+          needs_review: number;
+        };
+      }>(
+        baseUrl,
+        { title: 'GPay', body: 'Paid ₹55 to ramesh@okaxis' },
+        regJson.user.webhookToken
+      );
+      assert.equal(repeatIngest.status, 200);
+      assert.equal(repeatIngest.body.expense.category, 'Transport');
+      assert.equal(repeatIngest.body.expense.merchant, 'auto to college');
+      assert.equal(repeatIngest.body.expense.note, 'auto to college');
+      assert.equal(repeatIngest.body.expense.needs_review, 0);
+
+      // 5. Personal name without rule -> needs_review=1, dismiss clears flag without saving rule
+      const personalIngest = await postIngest<{
+        status: string;
+        expense: { id: string; merchant: string; needs_review: number };
+      }>(
+        baseUrl,
+        { title: 'SMS', body: 'Paid ₹120 to Priya' },
+        regJson.user.webhookToken
+      );
+      assert.equal(personalIngest.body.expense.needs_review, 1);
+
+      const dismissRes = await fetch(
+        `${baseUrl}/api/expenses/${personalIngest.body.expense.id}/resolve-tag`,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ dismiss: true }),
+        }
+      );
+      assert.equal(dismissRes.status, 200);
+      const dismissJson = (await dismissRes.json()) as {
+        transaction: { needs_review: number };
+        ruleSaved: boolean;
+      };
+      assert.equal(dismissJson.ruleSaved, false);
+      assert.equal(dismissJson.transaction.needs_review, 0);
+      assert.equal(await db.getMerchantRule(regJson.user.id, 'priya'), null);
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close((err) => (err ? reject(err) : resolve()))
+      );
+      db.close();
+    }
+  });
+});

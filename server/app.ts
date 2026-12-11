@@ -5,15 +5,25 @@ import {
   createAuthRouter,
   type AuthenticatedRequest,
 } from './auth.js';
-import type { ExpenseDatabase, UserRecord } from './db.js';
 import {
+  normalizeMerchantKey,
+  type ExpenseDatabase,
+  type UserRecord,
+} from './db.js';
+import {
+  ALLOWED_EXPENSE_CATEGORIES,
   enrichParsedExpenseWithAI,
   forwardHybridChatCompletion,
   generateAIResponse,
+  inferCategoryFromNoteWithAI,
   listHybridModels,
   type LlmConfig,
 } from './llm.js';
-import { parseUpiNotification } from './upiNotificationParser.js';
+import {
+  extractUpiVpa,
+  isPersonalOrGenericRecipient,
+  parseUpiNotification,
+} from './upiNotificationParser.js';
 import {
   runFinanceAssistant,
   type SupportedCurrency,
@@ -293,16 +303,45 @@ export function createApp({
       };
     }
 
-    // Hybrid AI enrichment (Local Ollama -> Cloud Groq -> deterministic fallback)
-    const enriched = await enrichParsedExpenseWithAI(parsed, resolvedLlmConfig);
+    // 1. Check user's learned merchant_rules first
+    const primaryKey = normalizeMerchantKey(parsed.merchant);
+    const vpaKey = extractUpiVpa(parsed.rawText);
+    let matchedRule = primaryKey
+      ? await db.getMerchantRule(params.userId, primaryKey)
+      : null;
+    if (!matchedRule && vpaKey && vpaKey !== primaryKey) {
+      matchedRule = await db.getMerchantRule(params.userId, vpaKey);
+    }
+
+    let finalMerchant = parsed.merchant;
+    let finalCategory = parsed.category;
+    let finalUpiRef = parsed.upiRef ?? null;
+    let needsReview = 0;
+
+    if (matchedRule) {
+      finalCategory = matchedRule.category;
+      finalMerchant = matchedRule.customLabel.trim() || parsed.merchant;
+      needsReview = 0;
+    } else {
+      const isPersonalOrGeneric = isPersonalOrGenericRecipient(
+        parsed.merchant,
+        parsed.rawText
+      );
+      // Hybrid AI enrichment (Local Ollama -> Cloud Groq -> deterministic fallback)
+      const enriched = await enrichParsedExpenseWithAI(parsed, resolvedLlmConfig);
+      finalMerchant = enriched.merchant;
+      finalCategory = enriched.category;
+      finalUpiRef = enriched.upiRef ?? null;
+      needsReview = isPersonalOrGeneric ? 1 : 0;
+    }
 
     const duplicate = await db.findRecentDuplicate(
-      enriched.amount,
-      enriched.merchant,
+      parsed.amount,
+      finalMerchant,
       60,
       new Date(),
       params.userId,
-      enriched.upiRef
+      finalUpiRef ?? undefined
     );
     if (duplicate) {
       return { status: 'duplicate' as const };
@@ -311,14 +350,15 @@ export function createApp({
     const expense = await db.insertExpense({
       userId: params.userId,
       type: 'expense',
-      amount: enriched.amount,
-      merchant: enriched.merchant,
-      description: enriched.merchant,
-      note: enriched.merchant,
-      category: enriched.category,
-      paymentMethod: enriched.paymentMethod,
+      amount: parsed.amount,
+      merchant: finalMerchant,
+      description: finalMerchant,
+      note: finalMerchant,
+      category: finalCategory,
+      paymentMethod: parsed.paymentMethod,
       source: params.source,
-      upiRef: enriched.upiRef ?? null,
+      upiRef: finalUpiRef,
+      needs_review: needsReview,
     });
 
     const availableBalance = await db.getAvailableBalance(params.userId);
@@ -696,6 +736,90 @@ export function createApp({
         available_balance,
       });
       res.json({ cleared: true, available_balance });
+    }
+  );
+
+  app.post(
+    '/api/expenses/:id/resolve-tag',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const userId = req.user!.id;
+      const expenseId = String(req.params.id);
+      const existing = await db.getExpenseById(expenseId, userId);
+      if (!existing) {
+        res.status(404).json({ error: 'Transaction not found' });
+        return;
+      }
+
+      const body = req.body ?? {};
+      if (body.dismiss === true) {
+        const dismissed = await db.updateExpense(
+          expenseId,
+          { needs_review: 0 },
+          userId
+        );
+        broadcastExpenseEvent(userId, 'expense', {
+          action: 'updated',
+          expense: dismissed,
+        });
+        res.json({ transaction: dismissed, ruleSaved: false });
+        return;
+      }
+
+      const rawNote = typeof body.note === 'string' ? body.note.trim() : '';
+      const rawCategory =
+        typeof body.category === 'string' ? body.category.trim() : '';
+      const rememberMerchant = Boolean(body.rememberMerchant);
+
+      const originalMerchantKey = normalizeMerchantKey(
+        existing.merchant || existing.note
+      );
+
+      let resolvedCategory = existing.category || 'Other';
+      if (rawCategory) {
+        const matchedCat = [
+          ...ALLOWED_EXPENSE_CATEGORIES,
+          'Salary',
+          'Freelance',
+        ].find((c) => c.toLowerCase() === rawCategory.toLowerCase());
+        resolvedCategory = matchedCat ?? rawCategory;
+      } else if (rawNote) {
+        resolvedCategory = await inferCategoryFromNoteWithAI(
+          rawNote,
+          existing.merchant || existing.note,
+          resolvedLlmConfig
+        );
+      }
+
+      const updatedNote = rawNote || existing.note || existing.merchant;
+      const updatedMerchant = rawNote || existing.merchant;
+
+      const updated = await db.resolveExpenseTag(expenseId, userId, {
+        category: resolvedCategory,
+        note: updatedNote,
+        merchant: updatedMerchant,
+      });
+
+      let ruleSaved = false;
+      if (rememberMerchant && originalMerchantKey) {
+        await db.upsertMerchantRule(
+          userId,
+          originalMerchantKey,
+          resolvedCategory,
+          rawNote
+        );
+        ruleSaved = true;
+      }
+
+      broadcastExpenseEvent(userId, 'expense', {
+        action: 'updated',
+        expense: updated,
+      });
+
+      res.json({
+        transaction: updated,
+        ruleSaved,
+      });
     }
   );
 

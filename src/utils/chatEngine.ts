@@ -131,6 +131,8 @@ const CATEGORY_KEYWORDS: Record<Category, string[]> = {
     'etf',
   ],
   UPI: ['upi', 'phonepe', 'gpay', 'paytm', 'bhim'],
+  Groceries: ['grocery', 'groceries', 'milk', 'vegetables', 'fruits', 'kirana', 'blinkit', 'zepto', 'dmart'],
+  Transfer: ['transfer', 'family', 'friend', 'split', 'owed', 'lent', 'mom', 'dad'],
   Salary: ['salary', 'payroll', 'paycheck', 'stipend', 'bonus'],
   Freelance: ['freelance', 'client', 'invoice', 'consulting', 'gig', 'project'],
   Other: ['other', 'misc', 'gift', 'donation'],

@@ -244,6 +244,24 @@ export const expenseApiService = {
     });
   },
 
+  resolveTag(
+    id: string,
+    payload: {
+      category?: string;
+      note?: string;
+      rememberMerchant?: boolean;
+      dismiss?: boolean;
+    }
+  ): Promise<{ transaction: Transaction; ruleSaved: boolean }> {
+    return requestJson<{ transaction: Transaction; ruleSaved: boolean }>(
+      `/api/expenses/${encodeURIComponent(id)}/resolve-tag`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
   askAssistant(payload: {
     message: string;
     history: Array<{ role: string; text: string }>;

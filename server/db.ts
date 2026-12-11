@@ -25,6 +25,7 @@ export interface ExpenseRecord {
   note: string;
   source: string;
   upiRef: string | null;
+  needs_review: number;
   created_at: string;
   createdAt: string;
 }
@@ -42,7 +43,23 @@ export interface CreateExpenseInput {
   note?: string;
   source?: string;
   upiRef?: string | null;
+  needs_review?: number;
+  needsReview?: boolean | number;
   createdAt?: string;
+}
+
+export interface MerchantRuleRecord {
+  id: string;
+  userId: string;
+  merchantKey: string;
+  category: string;
+  customLabel: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export function normalizeMerchantKey(merchant: string): string {
+  return merchant.trim().toLowerCase().replace(/\s+/g, ' ');
 }
 
 export interface UserRecord {
@@ -120,8 +137,21 @@ function mapRow(row: Row): ExpenseRecord {
     note: String(row.note ?? ''),
     source: String(row.source ?? 'PhonePe'),
     upiRef: row.upi_ref !== null && row.upi_ref !== undefined ? String(row.upi_ref) : null,
+    needs_review: Number(row.needs_review ?? 0) ? 1 : 0,
     created_at: createdAt,
     createdAt,
+  };
+}
+
+function mapMerchantRuleRow(row: Row): MerchantRuleRecord {
+  return {
+    id: String(row.id ?? ''),
+    userId: String(row.user_id ?? ''),
+    merchantKey: String(row.merchant_key ?? ''),
+    category: String(row.category ?? 'UPI'),
+    customLabel: String(row.custom_label ?? ''),
+    createdAt: String(row.created_at ?? ''),
+    updatedAt: String(row.updated_at ?? ''),
   };
 }
 
@@ -212,7 +242,18 @@ export class ExpenseDatabase {
           note TEXT NOT NULL DEFAULT '',
           source TEXT NOT NULL DEFAULT 'PhonePe',
           upi_ref TEXT,
+          needs_review INTEGER NOT NULL DEFAULT 0,
           created_at TEXT NOT NULL
+        )`,
+        `CREATE TABLE IF NOT EXISTS merchant_rules (
+          id TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          merchant_key TEXT NOT NULL,
+          category TEXT NOT NULL,
+          custom_label TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          UNIQUE(user_id, merchant_key)
         )`,
         `CREATE TABLE IF NOT EXISTS budgets (
           category TEXT PRIMARY KEY,
@@ -260,6 +301,14 @@ export class ExpenseDatabase {
       await this.client.execute('ALTER TABLE expenses ADD COLUMN upi_ref TEXT');
     }
 
+    try {
+      await this.client.execute('SELECT needs_review FROM expenses LIMIT 1');
+    } catch {
+      await this.client.execute(
+        'ALTER TABLE expenses ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0'
+      );
+    }
+
     await this.client.batch(
       [
         `CREATE INDEX IF NOT EXISTS idx_users_email
@@ -274,6 +323,10 @@ export class ExpenseDatabase {
           ON expenses (user_id, created_at DESC)`,
         `CREATE INDEX IF NOT EXISTS idx_expenses_user_upi_ref
           ON expenses (user_id, upi_ref)`,
+        `CREATE INDEX IF NOT EXISTS idx_expenses_user_review
+          ON expenses (user_id, needs_review, created_at DESC)`,
+        `CREATE INDEX IF NOT EXISTS idx_merchant_rules_user_key
+          ON merchant_rules (user_id, merchant_key)`,
         `CREATE INDEX IF NOT EXISTS idx_balance_adjustments_user_created
           ON balance_adjustments (user_id, created_at DESC)`,
       ],
@@ -575,15 +628,23 @@ export class ExpenseDatabase {
     const paymentMethod: PaymentMethod = input.paymentMethod ?? 'UPI';
     const source = (input.source ?? 'PhonePe').trim() || 'PhonePe';
     const upiRef = input.upiRef?.trim() || null;
+    const needsReview =
+      input.needs_review !== undefined
+        ? Number(input.needs_review)
+          ? 1
+          : 0
+        : input.needsReview
+          ? 1
+          : 0;
     const createdAt = input.createdAt ?? now.toISOString();
 
     await this.client.execute({
       sql: `
         INSERT INTO expenses (
           id, user_id, type, amount, merchant, description, category,
-          date, payment_method, note, source, upi_ref, created_at
+          date, payment_method, note, source, upi_ref, needs_review, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       args: [
         id,
@@ -598,6 +659,7 @@ export class ExpenseDatabase {
         note,
         source,
         upiRef,
+        needsReview,
         createdAt,
       ],
     });
@@ -618,6 +680,7 @@ export class ExpenseDatabase {
       note,
       source,
       upiRef,
+      needs_review: needsReview,
       created_at: createdAt,
       createdAt,
     };
@@ -669,6 +732,14 @@ export class ExpenseDatabase {
       const paymentMethod: PaymentMethod = input.paymentMethod ?? 'UPI';
       const source = (input.source ?? 'manual').trim() || 'manual';
       const upiRef = input.upiRef?.trim() || null;
+      const needsReview =
+        input.needs_review !== undefined
+          ? Number(input.needs_review)
+            ? 1
+            : 0
+          : input.needsReview
+            ? 1
+            : 0;
       const createdAt = input.createdAt ?? now.toISOString();
 
       if (userId && !existingIds.has(id)) {
@@ -684,9 +755,9 @@ export class ExpenseDatabase {
         sql: `
           INSERT OR IGNORE INTO expenses (
             id, user_id, type, amount, merchant, description, category,
-            date, payment_method, note, source, upi_ref, created_at
+            date, payment_method, note, source, upi_ref, needs_review, created_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
         args: [
           id,
@@ -701,6 +772,7 @@ export class ExpenseDatabase {
           note,
           source,
           upiRef,
+          needsReview,
           createdAt,
         ],
       });
@@ -718,6 +790,7 @@ export class ExpenseDatabase {
         note,
         source,
         upiRef,
+        needs_review: needsReview,
         created_at: createdAt,
         createdAt,
       });
@@ -768,13 +841,23 @@ export class ExpenseDatabase {
     const date = input.date ?? mapped.date;
     const paymentMethod = input.paymentMethod ?? mapped.paymentMethod;
     const source = input.source ?? mapped.source;
+    const needsReview =
+      input.needs_review !== undefined
+        ? Number(input.needs_review)
+          ? 1
+          : 0
+        : input.needsReview !== undefined
+          ? input.needsReview
+            ? 1
+            : 0
+          : mapped.needs_review;
 
     if (userId) {
       await this.client.execute({
         sql: `
           UPDATE expenses
           SET type = ?, amount = ?, merchant = ?, description = ?,
-              category = ?, date = ?, payment_method = ?, note = ?, source = ?
+              category = ?, date = ?, payment_method = ?, note = ?, source = ?, needs_review = ?
           WHERE id = ? AND user_id = ?
         `,
         args: [
@@ -787,6 +870,7 @@ export class ExpenseDatabase {
           paymentMethod,
           note,
           source,
+          needsReview,
           id,
           userId,
         ],
@@ -796,7 +880,7 @@ export class ExpenseDatabase {
         sql: `
           UPDATE expenses
           SET type = ?, amount = ?, merchant = ?, description = ?,
-              category = ?, date = ?, payment_method = ?, note = ?, source = ?
+              category = ?, date = ?, payment_method = ?, note = ?, source = ?, needs_review = ?
           WHERE id = ?
         `,
         args: [
@@ -809,6 +893,7 @@ export class ExpenseDatabase {
           paymentMethod,
           note,
           source,
+          needsReview,
           id,
         ],
       });
@@ -833,9 +918,105 @@ export class ExpenseDatabase {
       note,
       source,
       upiRef: mapped.upiRef,
+      needs_review: needsReview,
       created_at: mapped.created_at,
       createdAt: mapped.createdAt,
     };
+  }
+
+  async getExpenseById(
+    id: string,
+    userId?: string
+  ): Promise<ExpenseRecord | null> {
+    await this.init();
+    const res = userId
+      ? await this.client.execute({
+          sql: 'SELECT * FROM expenses WHERE id = ? AND user_id = ? LIMIT 1',
+          args: [id, userId],
+        })
+      : await this.client.execute({
+          sql: 'SELECT * FROM expenses WHERE id = ? LIMIT 1',
+          args: [id],
+        });
+    return res.rows[0] ? mapRow(res.rows[0]) : null;
+  }
+
+  async resolveExpenseTag(
+    id: string,
+    userId: string,
+    input: { category: string; note?: string; merchant?: string }
+  ): Promise<ExpenseRecord | null> {
+    return this.updateExpense(
+      id,
+      {
+        category: input.category,
+        note: input.note,
+        description: input.note,
+        merchant: input.merchant,
+        needs_review: 0,
+      },
+      userId
+    );
+  }
+
+  // --- Merchant Learning Rules ---
+  async getMerchantRule(
+    userId: string,
+    merchantKey: string
+  ): Promise<MerchantRuleRecord | null> {
+    await this.init();
+    const normalizedKey = normalizeMerchantKey(merchantKey);
+    if (!normalizedKey) return null;
+    const res = await this.client.execute({
+      sql: `
+        SELECT * FROM merchant_rules
+        WHERE user_id = ? AND merchant_key = ?
+        LIMIT 1
+      `,
+      args: [userId, normalizedKey],
+    });
+    return res.rows[0] ? mapMerchantRuleRow(res.rows[0]) : null;
+  }
+
+  async upsertMerchantRule(
+    userId: string,
+    merchantKey: string,
+    category: string,
+    customLabel: string = ''
+  ): Promise<MerchantRuleRecord> {
+    await this.init();
+    const normalizedKey = normalizeMerchantKey(merchantKey);
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const cleanCategory = category.trim() || 'Other';
+    const cleanLabel = customLabel.trim().slice(0, 100);
+
+    await this.client.execute({
+      sql: `
+        INSERT INTO merchant_rules (
+          id, user_id, merchant_key, category, custom_label, created_at, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, merchant_key) DO UPDATE SET
+          category = excluded.category,
+          custom_label = excluded.custom_label,
+          updated_at = excluded.updated_at
+      `,
+      args: [id, userId, normalizedKey, cleanCategory, cleanLabel, now, now],
+    });
+
+    const saved = await this.getMerchantRule(userId, normalizedKey);
+    return (
+      saved ?? {
+        id,
+        userId,
+        merchantKey: normalizedKey,
+        category: cleanCategory,
+        customLabel: cleanLabel,
+        createdAt: now,
+        updatedAt: now,
+      }
+    );
   }
 
   async deleteExpense(id: string, userId?: string): Promise<boolean> {

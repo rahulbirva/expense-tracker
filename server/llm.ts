@@ -6,8 +6,10 @@ import {
 export const ALLOWED_EXPENSE_CATEGORIES = [
   'Food',
   'Transport',
+  'Groceries',
   'Bills',
   'Shopping',
+  'Transfer',
   'Health',
   'Investments',
   'UPI',
@@ -441,4 +443,94 @@ Return strict JSON with cleaned merchant name and best category.`;
     category: finalCategory,
     aiProvider: aiRes.provider,
   };
+}
+
+function deterministicInferNoteCategory(text: string): string | null {
+  const lower = text.toLowerCase();
+  if (
+    /\b(grocery|groceries|milk|veg|vegetables|fruits|bread|eggs|curd|kirana|supermarket|provision|ration|blinkit|zepto|dmart|bigbasket)\b/.test(
+      lower
+    )
+  ) {
+    return 'Groceries';
+  }
+  if (
+    /\b(auto|cab|uber|ola|rapido|metro|bus|train|ticket|petrol|diesel|fuel|parking|toll|commute|rickshaw|irctc|flight)\b/.test(
+      lower
+    )
+  ) {
+    return 'Transport';
+  }
+  if (
+    /\b(food|lunch|dinner|breakfast|coffee|chai|tea|snacks|biryani|pizza|burger|cafe|restaurant|swiggy|zomato|bakery|tiffin|mess|canteen)\b/.test(
+      lower
+    )
+  ) {
+    return 'Food';
+  }
+  if (
+    /\b(transfer|sent to|mom|dad|mother|father|brother|sister|friend|family|rent share|split|owed|lent|repay|gift|pocket)\b/.test(
+      lower
+    )
+  ) {
+    return 'Transfer';
+  }
+  if (
+    /\b(bill|bills|electricity|water|wifi|broadband|internet|mobile|recharge|gas|rent|maintenance|subscription|netflix|spotify|emi)\b/.test(
+      lower
+    )
+  ) {
+    return 'Bills';
+  }
+  if (
+    /\b(shop|shopping|amazon|flipkart|myntra|clothes|shoes|shirt|electronics|stationary|books|notebook|mall)\b/.test(
+      lower
+    )
+  ) {
+    return 'Shopping';
+  }
+  if (
+    /\b(medicine|pharmacy|doctor|clinic|hospital|gym|health|chemist|medical|checkup)\b/.test(
+      lower
+    )
+  ) {
+    return 'Health';
+  }
+  if (/\b(sip|mutual fund|invest|shares|stocks|zerodha|groww|folio)\b/.test(lower)) {
+    return 'Investments';
+  }
+  return null;
+}
+
+/**
+ * Infer category when the user resolves a Quick-Tag item using free text
+ * (e.g., "auto to college" -> "Transport").
+ */
+export async function inferCategoryFromNoteWithAI(
+  note: string,
+  merchant: string,
+  config?: LlmConfig
+): Promise<string> {
+  const trimmedNote = note.trim();
+  const deterministic = deterministicInferNoteCategory(trimmedNote);
+  if (deterministic) {
+    return deterministic;
+  }
+
+  const aiRes = await generateAIResponse(
+    `Merchant/Payee: "${merchant}"\nUser note: "${trimmedNote}"\nMap this to one category from: ${ALLOWED_EXPENSE_CATEGORIES.join(', ')}.`,
+    `Classify a personal UPI payment note into exactly one category from: ${ALLOWED_EXPENSE_CATEGORIES.join(', ')}. Reply with JSON only: {"category":"<category>"}`,
+    config
+  );
+
+  if (aiRes.text) {
+    const classified = parseClassificationJson(aiRes.text);
+    const valid = ALLOWED_EXPENSE_CATEGORIES.find(
+      (c) => c.toLowerCase() === (classified?.category || '').toLowerCase()
+    );
+    if (valid) return valid;
+  }
+
+  const fallback = categorizeUpiMerchant(merchant, trimmedNote);
+  return fallback || 'Other';
 }

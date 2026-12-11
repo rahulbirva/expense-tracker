@@ -3,6 +3,7 @@ import { useFinance } from '../context/FinanceContext';
 import { formatCurrency } from '../utils/formatters';
 import { AnalyticsCharts } from './AnalyticsCharts';
 import { BudgetProgress } from './BudgetProgress';
+import { QuickTagBanner } from './QuickTagBanner';
 import { TransactionList } from './TransactionList';
 
 interface TrendInlineProps {
@@ -179,6 +180,9 @@ export function Dashboard({ activeTab }: DashboardProps) {
           Edit / Top Up
         </button>
       </section>
+
+      {/* Non-blocking Quick-Tag Card for pending personal/VPA transactions */}
+      <QuickTagBanner />
 
       {/* Unified Hairline KPI Strip */}
       <section

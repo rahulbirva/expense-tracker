@@ -191,6 +191,68 @@ export function categorizeUpiMerchant(
   return 'UPI';
 }
 
+const KNOWN_BRAND_EXTRA_PATTERN =
+  /\b(zomato|swiggy|uber|ola|blinkit|amazon|irctc|zepto|bigbasket|dmart|d-mart|flipkart|myntra|ajio|nykaa|meesho|rapido|namma yatri|blusmart|airtel|jio|vodafone|bsnl|bescom|apollo|pharmeasy|1mg|medplus|netflix|spotify|hotstar|prime video|starbucks|mcdonalds|kfc|dominos|chaayos|blue tokai|chai point|cred|zerodha|groww|upstox|croma|decathlon|ikea|zara|westside|zudio|bookmyshow|makemytrip|goibibo|redbus|hpcl|bpcl|iocl|fastag|mutual fund|sip|nach|cdsl|nsdl|pvt ltd|private limited|llp|mart|store|supermarket|pharmacy|hospital|bakery|restaurant|travels|motors|enterprises)\b/i;
+
+export function extractUpiVpa(text: string): string | undefined {
+  const match = text.match(/\b([a-z0-9._-]+@[a-z0-9]{2,})\b/i);
+  return match ? match[1].toLowerCase() : undefined;
+}
+
+export function isKnownBrandMerchant(
+  merchant: string,
+  fullText: string = ''
+): boolean {
+  const trimmed = merchant.trim();
+  if (!trimmed) return false;
+
+  // Check if merchant itself or its VPA handle prefix matches a known brand rule
+  const handlePrefix = trimmed.includes('@') ? trimmed.split('@')[0] : trimmed;
+  for (const rule of MERCHANT_CATEGORY_RULES) {
+    if (rule.pattern.test(trimmed) || rule.pattern.test(handlePrefix)) {
+      return true;
+    }
+  }
+  if (
+    KNOWN_BRAND_EXTRA_PATTERN.test(trimmed) ||
+    KNOWN_BRAND_EXTRA_PATTERN.test(handlePrefix)
+  ) {
+    return true;
+  }
+
+  // Also check fullText for known brand category match only if recipient isn't a plain VPA
+  if (!trimmed.includes('@') && fullText) {
+    for (const rule of MERCHANT_CATEGORY_RULES) {
+      if (rule.pattern.test(fullText)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export function isPersonalOrGenericRecipient(
+  merchant: string,
+  fullText: string = ''
+): boolean {
+  const trimmed = merchant.trim();
+  if (!trimmed) return true;
+  if (isKnownBrandMerchant(trimmed, fullText)) return false;
+
+  // Generic placeholders, VPA handles (name@okaxis, q123@ybl), phone numbers, or personal names
+  if (
+    /^(upi payment|bank debit|merchant|merchant name|unknown)$/i.test(trimmed) ||
+    /^[a-z0-9._-]+@[a-z]{2,}$/i.test(trimmed) ||
+    /^(?:\+?91[-\s]?)?\d{8,12}$/.test(trimmed)
+  ) {
+    return true;
+  }
+
+  // Any remaining unknown payee name without a matched brand is likely personal/local
+  return true;
+}
+
 export function parseUpiNotification(
   title: string = '',
   body: string = ''

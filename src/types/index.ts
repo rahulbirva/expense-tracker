@@ -3,8 +3,10 @@ export type TransactionType = 'expense' | 'income';
 export type Category =
   | 'Food'
   | 'Transport'
+  | 'Groceries'
   | 'Bills'
   | 'Shopping'
+  | 'Transfer'
   | 'Health'
   | 'Investments'
   | 'UPI'
@@ -28,6 +30,7 @@ export interface Transaction {
   note: string;
   merchant?: string;
   source?: string;
+  needs_review?: number;
   createdAt: string;
 }
 
@@ -94,8 +97,10 @@ export interface ToastNotification {
 export const ALL_CATEGORIES: Category[] = [
   'Food',
   'Transport',
+  'Groceries',
   'Bills',
   'Shopping',
+  'Transfer',
   'Health',
   'Investments',
   'UPI',
@@ -107,8 +112,10 @@ export const ALL_CATEGORIES: Category[] = [
 export const EXPENSE_CATEGORIES: Category[] = [
   'Food',
   'Transport',
+  'Groceries',
   'Bills',
   'Shopping',
+  'Transfer',
   'Health',
   'Investments',
   'UPI',
@@ -131,8 +138,10 @@ export const CURRENCY_CONFIG: Record<
 export const CATEGORY_COLORS: Record<Category, string> = {
   Food: '#DC2626',
   Transport: '#171717',
+  Groceries: '#16A34A',
   Bills: '#991B1B',
   Shopping: '#EF4444',
+  Transfer: '#525252',
   Health: '#525252',
   Investments: '#15803D',
   UPI: '#B91C1C',

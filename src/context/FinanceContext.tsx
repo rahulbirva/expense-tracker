@@ -74,6 +74,15 @@ interface FinanceContextValue {
   addTransactionsBulk: (inputs: TransactionInput[]) => void;
   updateTransaction: (id: string, input: TransactionInput) => void;
   deleteTransaction: (id: string) => void;
+  resolveTransactionTag: (
+    id: string,
+    payload: {
+      category?: string;
+      note?: string;
+      rememberMerchant?: boolean;
+      dismiss?: boolean;
+    }
+  ) => Promise<void>;
   updateBudget: (category: Category, limit: number) => void;
   setCurrency: (currency: CurrencyCode) => void;
   toggleTheme: () => void;
@@ -111,7 +120,8 @@ function transactionsDiffer(a: Transaction[], b: Transaction[]): boolean {
       x.date !== y.date ||
       x.note !== y.note ||
       x.type !== y.type ||
-      x.paymentMethod !== y.paymentMethod
+      x.paymentMethod !== y.paymentMethod ||
+      (x.needs_review ?? 0) !== (y.needs_review ?? 0)
     ) {
       return true;
     }
@@ -720,6 +730,33 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     [showToast]
   );
 
+  const resolveTransactionTag = useCallback(
+    async (
+      id: string,
+      payload: {
+        category?: string;
+        note?: string;
+        rememberMerchant?: boolean;
+        dismiss?: boolean;
+      }
+    ) => {
+      lastLocalMutationRef.current = Date.now();
+      const res = await expenseApiService.resolveTag(id, payload);
+      setTransactions((prev) =>
+        prev.map((tx) => (tx.id === id ? res.transaction : tx))
+      );
+      if (!payload.dismiss) {
+        showToast({
+          message: res.ruleSaved
+            ? `Saved under ${res.transaction.category} & remembered for future payments`
+            : `Categorized under ${res.transaction.category}`,
+          variant: 'success',
+        });
+      }
+    },
+    [showToast]
+  );
+
   const setCurrency = useCallback((currency: CurrencyCode) => {
     setSettings((prev) => ({ ...prev, currency }));
   }, []);
@@ -879,6 +916,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       addTransactionsBulk,
       updateTransaction,
       deleteTransaction,
+      resolveTransactionTag,
       updateBudget,
       setCurrency,
       toggleTheme,
@@ -923,6 +961,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       addTransactionsBulk,
       updateTransaction,
       deleteTransaction,
+      resolveTransactionTag,
       updateBudget,
       setCurrency,
       toggleTheme,
