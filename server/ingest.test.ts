@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { createApp } from './app.js';
 import { signAuthToken } from './auth.js';
 import { ExpenseDatabase, normalizeTursoUrl } from './db.js';
+import { generateAIResponse } from './llm.js';
 
 const TEST_API_KEY = 'test-ingest-secret-123';
 
@@ -735,6 +736,154 @@ describe('Ollama AI proxy endpoints', () => {
         mockOllama.close((err) => (err ? reject(err) : resolve()))
       );
       db.close();
+    }
+  });
+
+  it('supports hybrid Ollama -> Groq -> deterministic fallback and keeps /api/expenses/ingest working when LLMs are offline', async () => {
+    let groqPayload: Record<string, unknown> | null = null;
+    const mockOllama = http.createServer((req, res) => {
+      if (req.url === '/api/chat') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: { content: 'From local Ollama' },
+          })
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    const mockFailingOllama = http.createServer((_req, res) => {
+      res.writeHead(503);
+      res.end('Ollama down');
+    });
+
+    const mockGroq = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        groqPayload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<
+          string,
+          unknown
+        >;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: '{"merchant": "Blue Bottle Cafe", "category": "Food"}',
+                },
+              },
+            ],
+          })
+        );
+      });
+    });
+
+    await Promise.all([
+      new Promise<void>((r) => mockOllama.listen(0, '127.0.0.1', () => r())),
+      new Promise<void>((r) =>
+        mockFailingOllama.listen(0, '127.0.0.1', () => r())
+      ),
+      new Promise<void>((r) => mockGroq.listen(0, '127.0.0.1', () => r())),
+    ]);
+
+    const ollamaAddr = mockOllama.address();
+    const failAddr = mockFailingOllama.address();
+    const groqAddr = mockGroq.address();
+    assert(ollamaAddr && typeof ollamaAddr === 'object');
+    assert(failAddr && typeof failAddr === 'object');
+    assert(groqAddr && typeof groqAddr === 'object');
+
+    const groqUrl = `http://127.0.0.1:${groqAddr.port}/openai/v1/chat/completions`;
+
+    try {
+      // 1. Primary: Local Ollama succeeds
+      const primaryRes = await generateAIResponse('hello', 'system', {
+        ollamaBaseUrl: `http://127.0.0.1:${ollamaAddr.port}`,
+        ollamaModel: 'qwen2.5:7b',
+        groqApiKey: 'gsk_test',
+        groqBaseUrl: groqUrl,
+      });
+      assert.equal(primaryRes.provider, 'ollama');
+      assert.equal(primaryRes.text, 'From local Ollama');
+
+      // 2. Secondary: Ollama fails -> Cloud Groq fallback succeeds with temperature 0.1
+      const secondaryRes = await generateAIResponse('classify', 'system', {
+        ollamaBaseUrl: `http://127.0.0.1:${failAddr.port}`,
+        groqApiKey: 'gsk_test',
+        groqModel: 'llama-3.1-8b-instant',
+        groqBaseUrl: groqUrl,
+      });
+      assert.equal(secondaryRes.provider, 'groq');
+      assert.equal(secondaryRes.model, 'llama-3.1-8b-instant');
+      assert.ok(secondaryRes.text?.includes('Blue Bottle Cafe'));
+      assert.equal(groqPayload?.['temperature'], 0.1);
+      assert.equal(groqPayload?.['model'], 'llama-3.1-8b-instant');
+
+      // 3. Tertiary: Both offline/failing -> deterministic fallback without throwing, and ingest still succeeds
+      const tertiaryRes = await generateAIResponse('classify', 'system', {
+        ollamaBaseUrl: `http://127.0.0.1:${failAddr.port}`,
+        ollamaTimeoutMs: 250,
+        groqApiKey: '',
+      });
+      assert.equal(tertiaryRes.provider, 'deterministic');
+      assert.equal(tertiaryRes.text, null);
+
+      const db = new ExpenseDatabase(':memory:');
+      await db.init();
+      const app = createApp({
+        db,
+        ingestApiKey: TEST_API_KEY,
+        llmConfig: {
+          ollamaBaseUrl: `http://127.0.0.1:${failAddr.port}`,
+          ollamaTimeoutMs: 250,
+          groqApiKey: '',
+        },
+      });
+      const apiServer = http.createServer(app);
+      await new Promise<void>((r) => apiServer.listen(0, '127.0.0.1', () => r()));
+      const apiAddr = apiServer.address();
+      assert(apiAddr && typeof apiAddr === 'object');
+
+      try {
+        const ingestRes = await postIngest<{
+          status: string;
+          expense: { amount: number; merchant: string; category: string };
+        }>(
+          `http://127.0.0.1:${apiAddr.port}`,
+          {
+            title: 'Kotak Bank',
+            body: 'Sent Rs.210.00 from Kotak Bank A/c X0659 to LOCAL CORNER SHOP on 10-12-26. UPI Ref 112233445566',
+          },
+          TEST_API_KEY
+        );
+        assert.equal(ingestRes.status, 200);
+        assert.equal(ingestRes.body.status, 'saved');
+        assert.equal(ingestRes.body.expense.amount, 210);
+        assert.equal(ingestRes.body.expense.merchant, 'LOCAL CORNER SHOP');
+        assert.equal(ingestRes.body.expense.category, 'UPI');
+      } finally {
+        await new Promise<void>((resolve, reject) =>
+          apiServer.close((err) => (err ? reject(err) : resolve()))
+        );
+        db.close();
+      }
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve, reject) =>
+          mockOllama.close((err) => (err ? reject(err) : resolve()))
+        ),
+        new Promise<void>((resolve, reject) =>
+          mockFailingOllama.close((err) => (err ? reject(err) : resolve()))
+        ),
+        new Promise<void>((resolve, reject) =>
+          mockGroq.close((err) => (err ? reject(err) : resolve()))
+        ),
+      ]);
     }
   });
 });

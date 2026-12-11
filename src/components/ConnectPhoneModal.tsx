@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BatteryCharging,
   BellRing,
@@ -10,11 +10,19 @@ import {
   Loader2,
   RefreshCw,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Smartphone,
   X,
 } from 'lucide-react';
 import { useFinance } from '../context/FinanceContext';
 import { buildApiUrl } from '../services/apiService';
+import {
+  getNativeNotificationAccessEnabled,
+  isNativeApp,
+  openNativeNotificationAccessSettings,
+  syncNativeNotificationConfig,
+} from '../services/nativeBridge';
 import { formatCurrency } from '../utils/formatters';
 
 const MACRODROID_PLAY_STORE_URL =
@@ -59,6 +67,20 @@ export function ConnectPhoneModal() {
     useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [error, setError] = useState<string | null>(null);
+  const nativeAndroid = isNativeApp();
+  const [nativeAccessEnabled, setNativeAccessEnabled] = useState(false);
+  const [checkingNativeAccess, setCheckingNativeAccess] = useState(false);
+
+  const refreshNativeAccess = useCallback(async () => {
+    if (!nativeAndroid) return;
+    setCheckingNativeAccess(true);
+    try {
+      const enabled = await getNativeNotificationAccessEnabled();
+      setNativeAccessEnabled(enabled);
+    } finally {
+      setCheckingNativeAccess(false);
+    }
+  }, [nativeAndroid]);
 
   useEffect(() => {
     if (isConnectPhoneOpen) {
@@ -68,21 +90,32 @@ export function ConnectPhoneModal() {
       setLastSimulatedNote(null);
       setNowMs(Date.now());
       setError(null);
+      if (nativeAndroid && user) {
+        void syncNativeNotificationConfig(user.webhookToken);
+        void refreshNativeAccess();
+      }
     }
-  }, [isConnectPhoneOpen]);
+  }, [isConnectPhoneOpen, nativeAndroid, user, refreshNativeAccess]);
 
   useEffect(() => {
     if (!isConnectPhoneOpen) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 30000);
+    const onFocus = () => {
+      if (nativeAndroid) {
+        void refreshNativeAccess();
+      }
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') closeConnectPhoneModal();
     };
+    window.addEventListener('focus', onFocus);
     window.addEventListener('keydown', onKey);
     return () => {
       window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
       window.removeEventListener('keydown', onKey);
     };
-  }, [isConnectPhoneOpen, closeConnectPhoneModal]);
+  }, [isConnectPhoneOpen, nativeAndroid, refreshNativeAccess, closeConnectPhoneModal]);
 
   const latestSmsTransaction = useMemo(() => {
     const smsRows = transactions.filter((tx) => {
@@ -221,8 +254,84 @@ export function ConnectPhoneModal() {
         </header>
 
         <div className="space-y-4">
-          {/* STEP 1: Install MacroDroid */}
-          <article className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950">
+          {nativeAndroid ? (
+            /* Native Android Built-In Notification Listener Flow */
+            <article className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <span
+                    className={`flex h-8 w-8 items-center justify-center rounded-lg ${
+                      nativeAccessEnabled
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400'
+                        : 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
+                    }`}
+                  >
+                    {nativeAccessEnabled ? (
+                      <ShieldCheck className="h-4 w-4" />
+                    ) : (
+                      <ShieldAlert className="h-4 w-4" />
+                    )}
+                  </span>
+                  <div>
+                    <h3 className="text-sm font-semibold text-slate-900 dark:text-zinc-100">
+                      Built-In Android Notification Listener
+                    </h3>
+                    <p className="text-xs text-slate-500 dark:text-zinc-400">
+                      Status:{' '}
+                      <span
+                        className={`font-semibold ${
+                          nativeAccessEnabled
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : 'text-amber-600 dark:text-amber-400'
+                        }`}
+                      >
+                        {nativeAccessEnabled
+                          ? 'Enabled'
+                          : 'Permission Required'}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={checkingNativeAccess}
+                    onClick={() => void refreshNativeAccess()}
+                    aria-label="Refresh notification permission status"
+                    className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-semibold text-slate-700 transition motion-reduce:transition-none hover:bg-slate-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${checkingNativeAccess ? 'animate-spin' : ''}`}
+                    />
+                    Refresh
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void openNativeNotificationAccessSettings()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white transition motion-reduce:transition-none hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500"
+                  >
+                    <BellRing className="h-3.5 w-3.5" />
+                    Grant Notification Access
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-xs leading-relaxed text-slate-600 dark:text-zinc-300">
+                LedgerFlow captures bank debit SMS and UPI notifications directly in the background without MacroDroid. Your endpoint and <code className="font-mono">x-api-key</code> are synced automatically while signed in.
+              </p>
+
+              <div className="mt-3 rounded-lg border border-amber-200 bg-amber-50/80 p-3 text-[11px] leading-relaxed text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                <strong className="font-semibold">Android 13+ sideloaded APK tip:</strong>{' '}
+                If the <em>LedgerFlow</em> toggle inside Notification Access is greyed out, open Android{' '}
+                <strong>Settings → Apps → LedgerFlow → ⋮ (top right) → Allow restricted settings</strong>, then return here and tap <strong>Grant Notification Access</strong>.
+              </div>
+            </article>
+          ) : (
+            <>
+              {/* STEP 1: Install MacroDroid */}
+              <article className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <span className="flex h-6 w-6 items-center justify-center rounded-full bg-neutral-950 font-mono text-xs font-bold text-white dark:bg-white dark:text-neutral-950">
@@ -447,6 +556,8 @@ export function ConnectPhoneModal() {
               </div>
             </div>
           </article>
+            </>
+          )}
 
           {/* STEP 3: Verify Live Sync */}
           <article className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950">

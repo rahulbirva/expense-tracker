@@ -6,12 +6,20 @@ import {
   type AuthenticatedRequest,
 } from './auth.js';
 import type { ExpenseDatabase, UserRecord } from './db.js';
+import {
+  enrichParsedExpenseWithAI,
+  forwardHybridChatCompletion,
+  generateAIResponse,
+  listHybridModels,
+  type LlmConfig,
+} from './llm.js';
 import { parseUpiNotification } from './upiNotificationParser.js';
 
 export interface AppOptions {
   db: ExpenseDatabase;
   ingestApiKey: string;
   ollamaBaseUrl?: string;
+  llmConfig?: LlmConfig;
   jwtSecret?: string;
 }
 
@@ -92,14 +100,14 @@ export function createApp({
   db,
   ingestApiKey,
   ollamaBaseUrl,
+  llmConfig,
   jwtSecret,
 }: AppOptions) {
   const app = express();
-  const resolvedOllamaBaseUrl = (
-    ollamaBaseUrl ||
-    process.env.OLLAMA_BASE_URL ||
-    'http://127.0.0.1:11434'
-  ).replace(/\/+$/, '');
+  const resolvedLlmConfig: LlmConfig = {
+    ...llmConfig,
+    ...(ollamaBaseUrl !== undefined ? { ollamaBaseUrl } : {}),
+  };
 
   const requireAuth = createAuthMiddleware(db, jwtSecret);
   const sseClients = new Map<Response, string>();
@@ -269,13 +277,16 @@ export function createApp({
       };
     }
 
+    // Hybrid AI enrichment (Local Ollama -> Cloud Groq -> deterministic fallback)
+    const enriched = await enrichParsedExpenseWithAI(parsed, resolvedLlmConfig);
+
     const duplicate = await db.findRecentDuplicate(
-      parsed.amount,
-      parsed.merchant,
+      enriched.amount,
+      enriched.merchant,
       60,
       new Date(),
       params.userId,
-      parsed.upiRef
+      enriched.upiRef
     );
     if (duplicate) {
       return { status: 'duplicate' as const };
@@ -284,14 +295,14 @@ export function createApp({
     const expense = await db.insertExpense({
       userId: params.userId,
       type: 'expense',
-      amount: parsed.amount,
-      merchant: parsed.merchant,
-      description: parsed.merchant,
-      note: parsed.merchant,
-      category: parsed.category,
-      paymentMethod: parsed.paymentMethod,
+      amount: enriched.amount,
+      merchant: enriched.merchant,
+      description: enriched.merchant,
+      note: enriched.merchant,
+      category: enriched.category,
+      paymentMethod: enriched.paymentMethod,
       source: params.source,
-      upiRef: parsed.upiRef ?? null,
+      upiRef: enriched.upiRef ?? null,
     });
 
     broadcastExpenseEvent(params.userId, 'expense', {
@@ -574,58 +585,51 @@ export function createApp({
     }
   );
 
-  // Local Ollama OpenAI-compatible proxy endpoints
+  // Hybrid AI endpoints (Local Ollama primary -> Cloud Groq secondary -> deterministic fallback)
   app.get('/api/ai/models', async (_req: Request, res: Response) => {
-    try {
-      const upstream = await fetch(`${resolvedOllamaBaseUrl}/api/tags`);
-      if (!upstream.ok) {
-        res.status(502).json({
-          models: [],
-          error: `Ollama returned HTTP ${upstream.status}`,
-        });
-        return;
-      }
-      const data = (await upstream.json()) as {
-        models?: Array<{ name?: string }>;
-      };
-      const models = (data.models ?? [])
-        .map((m) => m.name)
-        .filter((name): name is string => Boolean(name));
-      res.json({ models });
-    } catch {
-      res.status(502).json({
-        models: [],
-        error: `Could not reach local Ollama at ${resolvedOllamaBaseUrl}. Start it with "ollama serve".`,
-      });
-    }
+    const result = await listHybridModels(resolvedLlmConfig);
+    res.json(result);
   });
 
   app.post('/api/ai/chat', async (req: Request, res: Response) => {
-    try {
-      const upstream = await fetch(
-        `${resolvedOllamaBaseUrl}/v1/chat/completions`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(req.body ?? {}),
-        }
+    const payload =
+      req.body && typeof req.body === 'object'
+        ? (req.body as Record<string, unknown>)
+        : {};
+    const result = await forwardHybridChatCompletion(payload, resolvedLlmConfig);
+    res.status(result.status).json(result.body);
+  });
+
+  app.post(
+    '/api/expenses/insights',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const summary = await db.getExpenseSummary(req.user!.id);
+      const topCategories = Object.entries(summary.byCategory)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 4)
+        .map(([cat, amt]) => `${cat}: ${amt}`)
+        .join(', ');
+
+      const aiRes = await generateAIResponse(
+        `Income: ${summary.totalIncome}, Expenses: ${summary.totalExpenses}, Net: ${summary.netBalance}, Transactions: ${summary.transactionCount}, Top categories: ${topCategories || 'None'}. Give 2 short actionable insights.`,
+        'You are a concise personal finance assistant. Keep the answer under 60 words.',
+        resolvedLlmConfig
       );
 
-      const text = await upstream.text();
-      res.status(upstream.status);
-      try {
-        res.json(JSON.parse(text));
-      } catch {
-        res.json({ error: { message: text || `Ollama error (${upstream.status})` } });
-      }
-    } catch {
-      res.status(502).json({
-        error: {
-          message: `Could not connect to local Ollama at ${resolvedOllamaBaseUrl}. Make sure Ollama is running (ollama serve).`,
-        },
+      const deterministicInsight =
+        summary.transactionCount === 0
+          ? 'No transactions logged yet. Connect your phone SMS webhook or add an entry to get spending insights.'
+          : `Logged ${summary.transactionCount} transactions totaling ${summary.totalExpenses} in expenses and ${summary.totalIncome} in income (${topCategories || 'No category breakdown'}).`;
+
+      res.json({
+        insight: aiRes.text || deterministicInsight,
+        provider: aiRes.provider,
+        model: aiRes.model ?? null,
+        summary,
       });
     }
-  });
+  );
 
   return app;
 }

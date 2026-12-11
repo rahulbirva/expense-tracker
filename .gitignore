@@ -6,6 +6,11 @@ dist/
 dist-server/
 dist-ssr/
 
+# Android Capacitor build artifacts (keep native source files)
+android/build/
+android/.gradle/
+android/app/build/
+
 # Environment variables & secrets (never commit)
 .env
 .env.local

@@ -15,6 +15,10 @@ import {
   expenseApiService,
 } from '../services/apiService';
 import { localStorageRepository } from '../services/storageService';
+import {
+  clearNativeNotificationConfig,
+  syncNativeNotificationConfig,
+} from '../services/nativeBridge';
 import type {
   AppSettings,
   AuthUser,
@@ -160,7 +164,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
         // Also check HTTP-only cookie session in case user logged in via cookie
         try {
           const res = await authApiService.me();
-          if (active) setUser(res.user);
+          if (active) {
+            setUser(res.user);
+            void syncNativeNotificationConfig(res.user.webhookToken);
+          }
         } catch {
           if (active) setUser(null);
         } finally {
@@ -171,7 +178,10 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const res = await authApiService.me();
-        if (active) setUser(res.user);
+        if (active) {
+          setUser(res.user);
+          void syncNativeNotificationConfig(res.user.webhookToken);
+        }
       } catch {
         localStorageRepository.clearAuthToken();
         if (active) setUser(null);
@@ -193,6 +203,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       initialSyncDoneRef.current = false;
       knownIdsRef.current.clear();
       setUser(res.user);
+      void syncNativeNotificationConfig(res.user.webhookToken);
       showToast({
         message: `Welcome back, ${res.user.name || res.user.email}`,
         variant: 'success',
@@ -208,6 +219,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
       initialSyncDoneRef.current = false;
       knownIdsRef.current.clear();
       setUser(res.user);
+      void syncNativeNotificationConfig(res.user.webhookToken);
       showToast({
         message: `Account created for ${res.user.email}`,
         variant: 'success',
@@ -222,6 +234,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore network error during logout
     }
+    void clearNativeNotificationConfig();
     localStorageRepository.clearAuthToken();
     localStorageRepository.clearAll();
     initialSyncDoneRef.current = false;
@@ -237,6 +250,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
   const regenerateWebhookToken = useCallback(async (): Promise<string | null> => {
     const res = await authApiService.regenerateToken();
     setUser(res.user);
+    void syncNativeNotificationConfig(res.webhookToken);
     showToast({
       message: 'Generated new phone webhook token',
       variant: 'success',

@@ -6,7 +6,12 @@ const PORT = Number(process.env.PORT) || 3001;
 const HOST = process.env.HOST || '0.0.0.0';
 const DATABASE_PATH = process.env.DATABASE_PATH || 'data/expenses.db';
 const INGEST_API_KEY = process.env.INGEST_API_KEY || '';
-const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
+const OLLAMA_BASE_URL =
+  process.env.OLLAMA_BASE_URL?.trim() ??
+  (process.env.NODE_ENV !== 'production' ? 'http://127.0.0.1:11434' : '');
+const OLLAMA_MODEL = process.env.OLLAMA_MODEL?.trim() || 'qwen2.5:7b';
+const GROQ_API_KEY = process.env.GROQ_API_KEY?.trim() || '';
+const GROQ_MODEL = process.env.GROQ_MODEL?.trim() || 'llama-3.1-8b-instant';
 
 if (!INGEST_API_KEY) {
   console.warn(
@@ -24,7 +29,12 @@ async function startServer() {
   const app = createApp({
     db,
     ingestApiKey: INGEST_API_KEY,
-    ollamaBaseUrl: OLLAMA_BASE_URL,
+    llmConfig: {
+      ollamaBaseUrl: OLLAMA_BASE_URL,
+      ollamaModel: OLLAMA_MODEL,
+      groqApiKey: GROQ_API_KEY,
+      groqModel: GROQ_MODEL,
+    },
   });
 
   const server = app.listen(PORT, HOST, () => {
