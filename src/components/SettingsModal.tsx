@@ -1,16 +1,22 @@
 import { useEffect, useState } from 'react';
 import {
+  Check,
   Eye,
   EyeOff,
+  Fingerprint,
   KeyRound,
   Keyboard,
+  Lock,
   Moon,
   RotateCcw,
+  ShieldCheck,
   Sun,
   Trash2,
   X,
 } from 'lucide-react';
+import { useAppLock } from '../context/AppLockContext';
 import { useFinance } from '../context/FinanceContext';
+import { PinKeypad } from './PinKeypad';
 import {
   GROK_MODELS,
   resolveEndpointAndModel,
@@ -30,10 +36,27 @@ export function SettingsModal() {
     clearAllData,
   } = useFinance();
 
+  const {
+    appLockEnabled,
+    biometricEnabled,
+    biometryAvailable,
+    biometryLabel,
+    setupPin,
+    changePin,
+    disableAppLock,
+    setBiometricEnabled,
+  } = useAppLock();
+
   const [confirmClear, setConfirmClear] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState('');
   const [modelDraft, setModelDraft] = useState('qwen2.5:7b');
   const [showKey, setShowKey] = useState(false);
+  const [pinFlowMode, setPinFlowMode] = useState<null | 'setup' | 'change'>(null);
+  const [pinStep, setPinStep] = useState<'create' | 'confirm'>('create');
+  const [firstPin, setFirstPin] = useState('');
+  const [pinDraft, setPinDraft] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinSavedNote, setPinSavedNote] = useState<string | null>(null);
 
   useEffect(() => {
     if (isSettingsOpen) {
@@ -45,10 +68,61 @@ export function SettingsModal() {
       setApiKeyDraft(savedKey);
       setModelDraft(resolved.model || 'qwen2.5:7b');
       setShowKey(false);
+      setPinFlowMode(null);
+      setPinStep('create');
+      setFirstPin('');
+      setPinDraft('');
+      setPinError(null);
+      setPinSavedNote(null);
     }
   }, [isSettingsOpen, settings.grokApiKey, settings.grokModel]);
 
   if (!isSettingsOpen) return null;
+
+  const startPinFlow = (mode: 'setup' | 'change') => {
+    setPinFlowMode(mode);
+    setPinStep('create');
+    setFirstPin('');
+    setPinDraft('');
+    setPinError(null);
+    setPinSavedNote(null);
+  };
+
+  const handlePinComplete = async (enteredPin: string) => {
+    if (pinStep === 'create') {
+      setFirstPin(enteredPin);
+      setPinDraft('');
+      setPinError(null);
+      setPinStep('confirm');
+      return;
+    }
+
+    if (enteredPin !== firstPin) {
+      setPinError('PINs did not match. Try again.');
+      setPinDraft('');
+      setFirstPin('');
+      setPinStep('create');
+      return;
+    }
+
+    try {
+      if (pinFlowMode === 'change') {
+        await changePin(enteredPin);
+        setPinSavedNote('4-digit PIN updated.');
+      } else {
+        await setupPin(enteredPin);
+        setPinSavedNote('App Lock enabled.');
+      }
+      setPinFlowMode(null);
+      setPinStep('create');
+      setFirstPin('');
+      setPinDraft('');
+      setPinError(null);
+    } catch (err) {
+      setPinError(err instanceof Error ? err.message : 'Failed to save PIN');
+      setPinDraft('');
+    }
+  };
 
   const currencies: CurrencyCode[] = ['INR', 'USD', 'EUR'];
   const effectiveKey = resolveGrokApiKey(apiKeyDraft || settings.grokApiKey);
@@ -203,6 +277,149 @@ export function SettingsModal() {
               </div>
             </div>
           </div>
+
+          {/* App Security / App Lock Card */}
+          <section
+            aria-label="App Security and App Lock"
+            className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-red-600 dark:text-red-500" />
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                    App Security / App Lock
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    {appLockEnabled
+                      ? '4-digit PIN active on launch & after 30s idle'
+                      : 'Protect your ledger with a 4-digit PIN or biometrics'}
+                  </p>
+                </div>
+              </div>
+              {appLockEnabled && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400">
+                  <Lock className="h-2.5 w-2.5" />
+                  Active
+                </span>
+              )}
+            </div>
+
+            {pinSavedNote && !pinFlowMode && (
+              <p className="mt-2.5 inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                <Check className="h-3.5 w-3.5" />
+                {pinSavedNote}
+              </p>
+            )}
+
+            {pinFlowMode ? (
+              <div className="mt-4 rounded-xl border border-[var(--lf-border)] bg-[var(--lf-bg)] p-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <p className="text-xs font-semibold text-[var(--lf-text)]">
+                    {pinStep === 'create'
+                      ? pinFlowMode === 'change'
+                        ? 'Step 1: Enter New 4-Digit PIN'
+                        : 'Step 1: Create 4-Digit PIN'
+                      : 'Step 2: Confirm 4-Digit PIN'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinFlowMode(null);
+                      setPinDraft('');
+                      setFirstPin('');
+                      setPinError(null);
+                    }}
+                    className="text-[11px] font-semibold text-[var(--lf-muted)] hover:text-[var(--lf-text)]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <PinKeypad
+                  compact
+                  value={pinDraft}
+                  onChange={(next) => {
+                    setPinDraft(next);
+                    if (pinError) setPinError(null);
+                  }}
+                  onComplete={(pin) => void handlePinComplete(pin)}
+                  error={pinError}
+                  keyboardActive={Boolean(pinFlowMode)}
+                />
+              </div>
+            ) : (
+              <div className="mt-3 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  {!appLockEnabled ? (
+                    <button
+                      type="button"
+                      onClick={() => startPinFlow('setup')}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-red-700 motion-reduce:transition-none"
+                    >
+                      <Lock className="h-3.5 w-3.5" />
+                      Enable 4-Digit App PIN
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => startPinFlow('change')}
+                        className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 motion-reduce:transition-none"
+                      >
+                        Change PIN
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          disableAppLock();
+                          setPinSavedNote('App Lock disabled.');
+                        }}
+                        className="rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-1.5 text-xs font-semibold text-rose-600 transition hover:bg-rose-100/70 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-400 motion-reduce:transition-none"
+                      >
+                        Disable App Lock
+                      </button>
+                    </>
+                  )}
+                </div>
+
+                {biometryAvailable && (
+                  <div className="flex items-center justify-between rounded-lg border border-slate-200 bg-white px-3 py-2.5 dark:border-zinc-800 dark:bg-zinc-900">
+                    <div className="flex items-center gap-2">
+                      <Fingerprint className="h-4 w-4 text-red-600 dark:text-red-500" />
+                      <div>
+                        <p className="text-xs font-semibold text-slate-900 dark:text-zinc-100">
+                          Unlock with {biometryLabel}
+                        </p>
+                        <p className="text-[10px] text-slate-500 dark:text-zinc-400">
+                          {appLockEnabled
+                            ? 'Prompt automatically on lock screen'
+                            : 'Enable a 4-digit PIN above to activate'}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      disabled={!appLockEnabled}
+                      aria-checked={biometricEnabled}
+                      onClick={() => setBiometricEnabled(!biometricEnabled)}
+                      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 motion-reduce:transition-none ${
+                        biometricEnabled
+                          ? 'bg-red-600'
+                          : 'bg-slate-300 dark:bg-zinc-700'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition motion-reduce:transition-none ${
+                          biometricEnabled ? 'translate-x-4' : 'translate-x-0.5'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* Theme Toggle */}
           <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 dark:border-zinc-800 dark:bg-zinc-950">

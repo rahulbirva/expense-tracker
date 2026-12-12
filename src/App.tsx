@@ -12,6 +12,7 @@ import {
   Sun,
   Target,
 } from 'lucide-react';
+import { AppLockScreen } from './components/AppLockScreen';
 import { AuthScreen } from './components/AuthScreen';
 import { BalanceModal } from './components/BalanceModal';
 import { ConnectPhoneModal } from './components/ConnectPhoneModal';
@@ -253,6 +254,7 @@ export function App() {
         onOpen={() => setIsChatOpen(true)}
         onClose={() => setIsChatOpen(false)}
       />
+      <AppLockScreen />
       <Toast />
     </div>
   );
