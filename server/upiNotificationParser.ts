@@ -162,7 +162,7 @@ export function inferNotificationPaymentMethod(
     return 'UPI';
   }
   if (
-    /\b(a\/c|acct|account|bank|card|neft|imps|rtgs|nach|ecs|sip|mutual\s*fund|folio|cdsl|nsdl|debited|withdrawn|atm|spent\s+on)\b/i.test(
+    /\b(a\/c|ac\s*[x*\d]+|acct|account|bank|card|neft|imps|rtgs|nach|ecs|sip|mutual\s*fund|folio|cdsl|nsdl|debited|withdrawn|atm|spent\s+on)\b/i.test(
       text
     )
   ) {
@@ -195,7 +195,7 @@ function cleanMerchant(
     .trim();
 
   // Avoid keeping bare card/account references if they slipped in as merchant
-  if (/^(?:your\s+)?(?:hdfc|kotak|sbi|icici|axis)?\s*(?:bank\s*)?(?:card|a\/c|acct|account)\s*[x*\d]+$/i.test(merchant)) {
+  if (/^(?:your\s+)?(?:hdfc|kotak|sbi|icici|axis)?\s*(?:bank\s*)?(?:card|a\/c|ac|acct|account)\s*[x*\d]+$/i.test(merchant)) {
     return fallbackLabel;
   }
 

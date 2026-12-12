@@ -406,6 +406,17 @@ describe('POST /api/expenses/ingest', () => {
         expectedCategory: 'Salary',
         expectedPaymentMethod: 'Bank Transfer',
       },
+      {
+        payload: {
+          title: '',
+          body: 'Received Rs.1.00 in your Kotak Bank AC 0659 from KSHAMA J AMIN on 12-12-26.UPI',
+          source: 'com.vivo.message',
+        },
+        expectedAmount: 1,
+        expectedMerchant: 'KSHAMA J AMIN',
+        expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
+      },
     ];
 
     for (const c of creditCases) {
@@ -431,8 +442,8 @@ describe('POST /api/expenses/ingest', () => {
       assert.equal(res.body.expense.needs_review, 0);
     }
 
-    // 1000 + 1500 + 2000 + 500 + 3250 + 250 + 45000 = 53500
-    assert.equal(await db.getAvailableBalance(admin.id), 53500);
+    // 1000 + 1500 + 2000 + 500 + 3250 + 250 + 45000 + 1 = 53501
+    assert.equal(await db.getAvailableBalance(admin.id), 53501);
 
     // Duplicate credit within 60 seconds should be suppressed cleanly
     const dupCredit = await postIngest<{ status: string }>(
@@ -442,7 +453,7 @@ describe('POST /api/expenses/ingest', () => {
     );
     assert.equal(dupCredit.status, 200);
     assert.equal(dupCredit.body.status, 'duplicate');
-    assert.equal(await db.getAvailableBalance(admin.id), 53500);
+    assert.equal(await db.getAvailableBalance(admin.id), 53501);
   });
 
   it('suppresses duplicate expenses with same amount and merchant within 60 seconds', async () => {
