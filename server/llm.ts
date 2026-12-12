@@ -392,6 +392,10 @@ export async function enrichParsedExpenseWithAI(
   parsed: ParsedUpiExpense,
   config?: LlmConfig
 ): Promise<ParsedUpiExpense & { aiProvider: LlmProviderName }> {
+  if (parsed.type === 'income') {
+    return { ...parsed, aiProvider: 'deterministic' };
+  }
+
   const needsClassification =
     parsed.category === 'UPI' ||
     parsed.merchant === 'UPI Payment' ||

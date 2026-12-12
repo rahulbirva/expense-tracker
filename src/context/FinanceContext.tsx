@@ -376,8 +376,8 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
           showToast({
             message:
               newWebhookItems.length === 1
-                ? `${latest.source || 'UPI'} expense logged: ${formatCurrency(latest.amount, settingsRef.current.currency)} • ${label}`
-                : `${newWebhookItems.length} new UPI expenses synced`,
+                ? `${latest.source || 'UPI'} ${latest.type === 'income' ? 'credited' : 'logged'}: ${formatCurrency(latest.amount, settingsRef.current.currency)} • ${label}`
+                : `${newWebhookItems.length} new UPI transactions synced`,
             variant: 'success',
           });
         }
@@ -481,7 +481,7 @@ export function FinanceProvider({ children }: { children: React.ReactNode }) {
             const label =
               incoming.merchant || incoming.note || incoming.category;
             showToast({
-              message: `${incoming.source || 'SMS'} logged: ${formatCurrency(incoming.amount, settingsRef.current.currency)} • ${label}`,
+              message: `${incoming.source || 'SMS'} ${incoming.type === 'income' ? 'credited' : 'logged'}: ${formatCurrency(incoming.amount, settingsRef.current.currency)} • ${label}`,
               variant: 'success',
             });
             return;

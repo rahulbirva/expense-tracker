@@ -1,7 +1,9 @@
 export type ParsedPaymentMethod = 'UPI' | 'Bank Transfer';
+export type ParsedTransactionType = 'expense' | 'income';
 
 export interface ParsedUpiExpense {
   matched: true;
+  type: ParsedTransactionType;
   amount: number;
   merchant: string;
   category: string;
@@ -12,7 +14,7 @@ export interface ParsedUpiExpense {
 
 export interface IgnoredUpiNotification {
   matched: false;
-  reason: 'Not a debit transaction';
+  reason: 'Not a debit or credit transaction';
 }
 
 export type ParseUpiResult = ParsedUpiExpense | IgnoredUpiNotification;
@@ -53,14 +55,54 @@ const MERCHANT_CATEGORY_RULES: { category: string; pattern: RegExp }[] = [
 ];
 
 const IGNORE_PATTERNS: RegExp[] = [
-  // Incoming money / credits to bank account
-  /\b(money\s+received|received\s+(?:₹|\u20B9|rs\.?|inr)|sent\s+you|added\s+to\s+(?:your\s+)?(?:wallet|bank|account)|deposited\s+(?:in|into|to)|refund(?:ed)?)\b/i,
-  /\b(?:a\/c|acct|account|wallet|card)\b[^.\n]{0,40}\b(?:is\s+|has\s+been\s+)?credited\b/i,
-  /^(?:₹|\u20B9|rs\.?|inr)\s*[\d,]+(?:\.\d{1,2})?\s+(?:is\s+|has\s+been\s+)?credited\b/i,
-  // Payment requests / failures / reversals
-  /\b(requested|requesting|collect\s+request|failed|declined|unsuccessful|cancelled|canceled|reversed|expired|pending\s+approval)\b/i,
+  // Payment requests / failures / OTPs / reversals that didn't move funds into bank
+  /\b(requested|requesting|collect\s+request|failed|declined|unsuccessful|cancelled|canceled|expired|pending\s+approval|one\s*time\s*password|otp\b)\b/i,
   // Promotional / cashback / scratch card notifications
   /\b(cashback|scratch\s*card|reward|coupon|voucher|discount|offer\s+valid|claim\s+now|unlock\s+now|win\s+(?:up\s*to|flat)?|get\s+(?:up\s*to|flat)?\s*(?:₹|\u20B9|rs\.?|inr|\d+%))\b/i,
+];
+
+const CREDIT_PATTERNS: { pattern: RegExp; amountIndex: number; senderIndex?: number }[] = [
+  // "Rahul sent you ₹250" / "Money Received: Rahul sent you ₹250"
+  {
+    pattern:
+      /(?:^|\b)(?:money\s+received\s*[:-]?\s*)?([a-z0-9._-]+(?:\s+[a-z0-9._-]+){0,3})\s+sent\s+you\s+(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i,
+    amountIndex: 2,
+    senderIndex: 1,
+  },
+  // "Received ₹1,500 from Rahul", "Received Rs.500.00 in Kotak Bank A/c X0659 from PRAPTHI on 12-12-26"
+  {
+    pattern:
+      /(?:^|\b)(?:money\s+received\s*(?::|-)?\s*)?(?:you\s+(?:have\s+)?)?(?:received|got)\s+(?:a\s+payment\s+of\s+)?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)(?:[^\n]*?\b(?:from|by|via)\s+([^\n.;]+))?/i,
+    amountIndex: 1,
+    senderIndex: 2,
+  },
+  // "Added ₹500 to your bank/account/wallet from Rahul"
+  {
+    pattern:
+      /\badded\s+(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s+(?:to|into|in)\s+(?:your\s+)?(?:bank|account|a\/c|acct|wallet)\b(?:[^\n]*?\b(?:from|by|via)\s+([^\n.;]+))?/i,
+    amountIndex: 1,
+    senderIndex: 2,
+  },
+  // "Rs. 2,000.00 credited to A/c XX1234 ... from ..." / "INR 5000 deposited in A/c ... from ..." / "₹1,500 received from Rahul"
+  {
+    pattern:
+      /(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)\s*(?:has\s+been\s+|is\s+|was\s+)?(?:received|credited|deposited|refunded)\b(?:[^\n]*?\b(?:from|by|via|info\s*:\s*upi\/)\s+([^\n.;]+))?/i,
+    amountIndex: 1,
+    senderIndex: 2,
+  },
+  // "Your A/c XX1234 is credited by Rs. 2,000.00 ..." / "Credited Rs. 500 to A/c ... from ..."
+  {
+    pattern:
+      /\b(?:credited|deposited|refunded)\s+(?:to\s+(?:your\s+)?(?:a\/c|acct|account)\s*[x*\d]+\s+)?(?:by|for|with|of)?\s*(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)(?:[^\n]*?\b(?:from|by|via|info\s*:\s*upi\/)\s+([^\n.;]+))?/i,
+    amountIndex: 1,
+    senderIndex: 2,
+  },
+  // Generic fallback when "credited" or "deposited" appears with an amount
+  {
+    pattern:
+      /\b(?:credited|deposited)\b[^.\n]{0,60}?(?:₹|\u20B9|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)/i,
+    amountIndex: 1,
+  },
 ];
 
 const DEBIT_PATTERNS: RegExp[] = [
@@ -253,6 +295,39 @@ export function isPersonalOrGenericRecipient(
   return true;
 }
 
+function cleanCreditSender(
+  raw: string | undefined,
+  fallbackLabel: string
+): string {
+  if (!raw) return fallbackLabel;
+  // Prefer explicit `from <sender>` over transfer rail prefixes like `NEFT from ACME CORP`
+  const fromMatch = raw.match(/\bfrom\s+(.+)$/i);
+  let candidate = (fromMatch ? fromMatch[1] : raw)
+    .trim()
+    .replace(/^(?:money\s+received|payment\s+received|gpay|google\s*pay|phonepe|paytm|bhim)\s*[:-]?\s*/i, '')
+    .replace(/^(?:neft|imps|rtgs|upi|ach|nach|transfer)(?:\s*\/\s*[a-z0-9_-]+)?\s*(?:from|by|via)?\s*/i, '')
+    .replace(/\b(?:into|to)\s+(?:your\s+)?(?:kotak|hdfc|sbi|icici|axis)?\s*(?:bank\s*)?(?:a\/c|acct|account)\b.*$/i, '')
+    .trim();
+
+  if (!candidate) return fallbackLabel;
+  return cleanMerchant(candidate, fallbackLabel);
+}
+
+function categorizeCreditSender(
+  sender: string,
+  fullText: string,
+  paymentMethod: ParsedPaymentMethod
+): string {
+  const combined = `${sender} ${fullText}`;
+  if (/\b(salary|payroll|paycheck|stipend|bonus|wages)\b/i.test(combined)) {
+    return 'Salary';
+  }
+  if (/\b(freelance|invoice|client|consulting|payout)\b/i.test(combined)) {
+    return 'Freelance';
+  }
+  return paymentMethod === 'UPI' ? 'UPI' : 'Other';
+}
+
 export function parseUpiNotification(
   title: string = '',
   body: string = ''
@@ -265,7 +340,7 @@ export function parseUpiNotification(
     .trim();
 
   if (!combined) {
-    return { matched: false, reason: 'Not a debit transaction' };
+    return { matched: false, reason: 'Not a debit or credit transaction' };
   }
 
   const isInvestment = INVESTMENT_KEYWORDS.test(combined);
@@ -275,11 +350,46 @@ export function parseUpiNotification(
       if (isInvestment && !/\b(failed|declined|reversed|cancelled|canceled|refund)\b/i.test(combined)) {
         continue;
       }
-      return { matched: false, reason: 'Not a debit transaction' };
+      return { matched: false, reason: 'Not a debit or credit transaction' };
     }
   }
 
   const paymentMethod = inferNotificationPaymentMethod(combined);
+
+  const isExplicitDebitSignal =
+    /\b(debited|spent|withdrawn|paid\s+(?:₹|\u20B9|rs\.?|inr)|sent\s+(?:₹|\u20B9|rs\.?|inr)|money\s+sent)\b/i.test(
+      combined
+    ) ||
+    (isInvestment && /\b(sip|nach|allotted|purchase)\b/i.test(combined));
+
+  if (!isExplicitDebitSignal) {
+    for (const rule of CREDIT_PATTERNS) {
+      const match = combined.match(rule.pattern);
+      if (!match) continue;
+
+      const amount = parseAmount(match[rule.amountIndex] ?? '');
+      if (amount <= 0) continue;
+
+      const rawSender =
+        rule.senderIndex !== undefined ? match[rule.senderIndex] : undefined;
+      const fallbackLabel =
+        paymentMethod === 'UPI' ? 'Money Received' : 'Bank Credit';
+      const merchant = cleanCreditSender(rawSender, fallbackLabel);
+      const category = categorizeCreditSender(merchant, combined, paymentMethod);
+      const upiRef = extractUpiRef(combined);
+
+      return {
+        matched: true,
+        type: 'income',
+        amount,
+        merchant,
+        category,
+        paymentMethod,
+        upiRef,
+        rawText: combined,
+      };
+    }
+  }
 
   for (let i = 0; i < DEBIT_PATTERNS.length; i++) {
     const pattern = DEBIT_PATTERNS[i];
@@ -305,6 +415,7 @@ export function parseUpiNotification(
 
     return {
       matched: true,
+      type: 'expense',
       amount,
       merchant,
       category,
@@ -314,5 +425,5 @@ export function parseUpiNotification(
     };
   }
 
-  return { matched: false, reason: 'Not a debit transaction' };
+  return { matched: false, reason: 'Not a debit or credit transaction' };
 }

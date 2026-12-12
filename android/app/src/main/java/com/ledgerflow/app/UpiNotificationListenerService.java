@@ -56,6 +56,10 @@ public class UpiNotificationListenerService extends NotificationListenerService 
         "rs ",
         "paid to",
         "received from",
+        "received rs",
+        "money received",
+        "sent you",
+        "deposited",
         "transaction"
     };
 

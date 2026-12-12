@@ -307,17 +307,17 @@ describe('POST /api/expenses/ingest', () => {
     sseController.abort();
   });
 
-  it('ignores promotional, cashback, request, and credit notifications with 200', async () => {
-    const nonExpenses = [
+  it('ignores promotional, cashback, request, failed, and empty notifications with 200', async () => {
+    const nonTransactions = [
       { title: 'PhonePe Offer', body: 'Win up to ₹500 cashback on your next UPI scan!' },
       { title: 'PhonePe', body: 'Scratch card unlocked! Get flat ₹50 cashback.' },
-      { title: 'Money Received', body: 'Received ₹1,500 from Rahul' },
-      { title: 'Bank Alert', body: 'Your A/c XX1234 is credited by Rs. 2,000.00' },
+      { title: 'Cashback Credited', body: '₹25 cashback credited to your rewards wallet.' },
       { title: 'Collect Request', body: 'Ramesh requested ₹300 on PhonePe' },
+      { title: 'PhonePe', body: 'Payment of ₹450 failed due to bank server error' },
       { title: '', body: '' },
     ];
 
-    for (const payload of nonExpenses) {
+    for (const payload of nonTransactions) {
       const res = await postIngest<{ status: string; reason: string }>(
         baseUrl,
         payload,
@@ -325,10 +325,124 @@ describe('POST /api/expenses/ingest', () => {
       );
       assert.equal(res.status, 200);
       assert.equal(res.body.status, 'ignored');
-      assert.equal(res.body.reason, 'Not a debit transaction');
+      assert.equal(res.body.reason, 'Not a debit or credit transaction');
     }
 
     assert.equal((await db.listExpenses()).length, 0);
+  });
+
+  it('parses and saves incoming credit and UPI money-received notifications as income and increases available_balance', async () => {
+    const admin = await db.ensureDefaultAdminUser(TEST_API_KEY);
+    await db.updateAvailableBalance(admin.id, {
+      mode: 'set',
+      amount: 1000,
+      note: 'Initial balance',
+    });
+
+    const creditCases = [
+      {
+        payload: {
+          title: 'Money Received',
+          body: 'Received ₹1,500 from Rahul',
+          source: 'PhonePe',
+        },
+        expectedAmount: 1500,
+        expectedMerchant: 'Rahul',
+        expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
+      },
+      {
+        payload: {
+          title: 'Bank Alert',
+          body: 'Your A/c XX1234 is credited by Rs. 2,000.00',
+          source: 'BankSMS',
+        },
+        expectedAmount: 2000,
+        expectedMerchant: 'Bank Credit',
+        expectedCategory: 'Other',
+        expectedPaymentMethod: 'Bank Transfer',
+      },
+      {
+        payload: {
+          title: 'Kotak Bank',
+          body: 'Received Rs.500.00 in your Kotak Bank A/c X0659 from PRAPTHI PRAVEEN HEGD on 12-12-26. UPI Ref 671016989999',
+          source: 'com.vivo.message',
+        },
+        expectedAmount: 500,
+        expectedMerchant: 'PRAPTHI PRAVEEN HEGD',
+        expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
+      },
+      {
+        payload: {
+          title: 'HDFC Bank',
+          body: 'Rs. 3,250.00 credited to HDFC A/c XX4321 by NEFT from ACME CORP on 12-12-26',
+          source: 'BankSMS',
+        },
+        expectedAmount: 3250,
+        expectedMerchant: 'ACME CORP',
+        expectedCategory: 'Other',
+        expectedPaymentMethod: 'Bank Transfer',
+      },
+      {
+        payload: {
+          title: 'GPay',
+          body: 'Rahul sent you ₹250',
+          source: 'com.google.android.apps.nbu.paisa.user',
+        },
+        expectedAmount: 250,
+        expectedMerchant: 'Rahul',
+        expectedCategory: 'UPI',
+        expectedPaymentMethod: 'UPI',
+      },
+      {
+        payload: {
+          title: 'Payroll',
+          body: 'Salary of Rs.45,000 credited to A/c XX1234',
+          source: 'BankSMS',
+        },
+        expectedAmount: 45000,
+        expectedMerchant: 'Bank Credit',
+        expectedCategory: 'Salary',
+        expectedPaymentMethod: 'Bank Transfer',
+      },
+    ];
+
+    for (const c of creditCases) {
+      const res = await postIngest<{
+        status: string;
+        expense: {
+          type: string;
+          amount: number;
+          merchant: string;
+          category: string;
+          paymentMethod: string;
+          needs_review: number;
+        };
+      }>(baseUrl, c.payload, TEST_API_KEY);
+
+      assert.equal(res.status, 200);
+      assert.equal(res.body.status, 'saved');
+      assert.equal(res.body.expense.type, 'income');
+      assert.equal(res.body.expense.amount, c.expectedAmount);
+      assert.equal(res.body.expense.merchant, c.expectedMerchant);
+      assert.equal(res.body.expense.category, c.expectedCategory);
+      assert.equal(res.body.expense.paymentMethod, c.expectedPaymentMethod);
+      assert.equal(res.body.expense.needs_review, 0);
+    }
+
+    // 1000 + 1500 + 2000 + 500 + 3250 + 250 + 45000 = 53500
+    assert.equal(await db.getAvailableBalance(admin.id), 53500);
+
+    // Duplicate credit within 60 seconds should be suppressed cleanly
+    const dupCredit = await postIngest<{ status: string }>(
+      baseUrl,
+      { title: 'PhonePe', body: 'Received ₹1,500 from Rahul' },
+      TEST_API_KEY
+    );
+    assert.equal(dupCredit.status, 200);
+    assert.equal(dupCredit.body.status, 'duplicate');
+    assert.equal(await db.getAvailableBalance(admin.id), 53500);
   });
 
   it('suppresses duplicate expenses with same amount and merchant within 60 seconds', async () => {

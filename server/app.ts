@@ -322,6 +322,8 @@ export function createApp({
       finalCategory = matchedRule.category;
       finalMerchant = matchedRule.customLabel.trim() || parsed.merchant;
       needsReview = 0;
+    } else if (parsed.type === 'income') {
+      needsReview = 0;
     } else {
       const isPersonalOrGeneric = isPersonalOrGenericRecipient(
         parsed.merchant,
@@ -341,7 +343,8 @@ export function createApp({
       60,
       new Date(),
       params.userId,
-      finalUpiRef ?? undefined
+      finalUpiRef ?? undefined,
+      parsed.type
     );
     if (duplicate) {
       return { status: 'duplicate' as const };
@@ -349,7 +352,7 @@ export function createApp({
 
     const expense = await db.insertExpense({
       userId: params.userId,
-      type: 'expense',
+      type: parsed.type,
       amount: parsed.amount,
       merchant: finalMerchant,
       description: finalMerchant,
@@ -437,7 +440,7 @@ export function createApp({
 
       const statusDetail =
         result.status === 'saved'
-          ? `status=saved, expenseId=${result.expense.id}, amount=${result.expense.amount}, merchant="${result.expense.merchant}", category="${result.expense.category}"`
+          ? `status=saved, type=${result.expense.type}, expenseId=${result.expense.id}, amount=${result.expense.amount}, merchant="${result.expense.merchant}", category="${result.expense.category}"`
           : result.status === 'ignored'
             ? `status=ignored, reason="${result.reason}"`
             : 'status=duplicate';

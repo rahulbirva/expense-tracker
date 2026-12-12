@@ -549,7 +549,8 @@ export class ExpenseDatabase {
     windowSeconds: number = 60,
     now: Date = new Date(),
     userId?: string,
-    upiRef?: string
+    upiRef?: string,
+    type: TransactionType = 'expense'
   ): Promise<ExpenseRecord | null> {
     await this.init();
 
@@ -579,14 +580,14 @@ export class ExpenseDatabase {
         sql: `
           SELECT * FROM expenses
           WHERE user_id = ?
-            AND type = 'expense'
+            AND type = ?
             AND ABS(amount - ?) < 1e-9
             AND LOWER(TRIM(merchant)) = ?
             AND created_at >= ?
           ORDER BY created_at DESC
           LIMIT 1
         `,
-        args: [userId, amount, normalizedMerchant, cutoffIso],
+        args: [userId, type, amount, normalizedMerchant, cutoffIso],
       });
       return result.rows[0] ? mapRow(result.rows[0]) : null;
     }
@@ -594,14 +595,14 @@ export class ExpenseDatabase {
     const result = await this.client.execute({
       sql: `
         SELECT * FROM expenses
-        WHERE type = 'expense'
+        WHERE type = ?
           AND ABS(amount - ?) < 1e-9
           AND LOWER(TRIM(merchant)) = ?
           AND created_at >= ?
         ORDER BY created_at DESC
         LIMIT 1
       `,
-      args: [amount, normalizedMerchant, cutoffIso],
+      args: [type, amount, normalizedMerchant, cutoffIso],
     });
 
     const row = result.rows[0];

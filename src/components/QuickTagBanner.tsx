@@ -115,7 +115,7 @@ export function QuickTagBanner() {
               <span className="font-mono tabular-nums">
                 {formatCurrency(current.amount, settings.currency)}
               </span>{' '}
-              paid to{' '}
+              {current.type === 'income' ? 'received from' : 'paid to'}{' '}
               <span className="text-[var(--lf-accent)]">{recipient}</span>
               <span className="mx-1.5 text-[var(--lf-muted)]">•</span>
               <span className="text-xs font-normal text-[var(--lf-muted)]">
